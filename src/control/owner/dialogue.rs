@@ -559,44 +559,94 @@ fn parse_voice_control(config: &ControlConfig, text: &str) -> Option<VoiceContro
     let mut normalized = addressed(config, text)
         .filter(|s| !s.is_empty())
         .unwrap_or(text)
+        .replace('\u{2019}', "'")
         .trim()
-        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim_end_matches(['.', '!', '?', '。', '！', '？', ',', ';'])
         .to_ascii_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    for prefix in [
-        "hey deskdive,",
-        "hey deskdive",
-        "ok deskdive,",
-        "ok deskdive",
-        "deskdive,",
-        "deskdive",
-        "please",
-    ] {
-        if let Some(rest) = normalized.strip_prefix(prefix) {
-            normalized = rest.trim_start_matches([',', ':', ' ']).to_owned();
+    loop {
+        let mut stripped = false;
+        for prefix in [
+            "hey deskdive,",
+            "hey deskdive",
+            "ok deskdive,",
+            "ok deskdive",
+            "deskdive,",
+            "deskdive",
+            "please",
+            "can you",
+            "could you",
+        ] {
+            if let Some(rest) = normalized.strip_prefix(prefix)
+                && (rest.is_empty() || rest.starts_with([' ', ',', ':']))
+            {
+                normalized = rest.trim_start_matches([',', ':', ' ']).to_owned();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
         }
     }
     match normalized.as_str() {
-        "stop" | "stop immediately" | "emergency stop" | "halt" | "停止" | "停" => {
+        "stop" | "stop immediately" | "emergency stop" | "stop now" | "halt"
+        | "stop everything" | "stop all" | "停止" | "停" => {
             Some(VoiceControlIntent::EmergencyStop)
         }
-        "cancel" | "cancel task" | "cancel what you're doing" | "abort" | "取消" => {
-            Some(VoiceControlIntent::Cancel)
-        }
-        "pause" | "pause what you're doing" | "hold on" | "暂停" => {
-            Some(VoiceControlIntent::Pause)
-        }
-        "continue" | "resume" | "resume task" | "go ahead" | "继续" => {
-            Some(VoiceControlIntent::Resume)
-        }
-        "status" | "task status" | "what is the status" | "progress" | "状态" => {
-            Some(VoiceControlIntent::Status)
-        }
-        "repeat" | "say that again" | "repeat last response" | "重复" => {
-            Some(VoiceControlIntent::Repeat)
-        }
+        "cancel"
+        | "cancel task"
+        | "cancel the task"
+        | "cancel current task"
+        | "cancel the current task"
+        | "cancel this task"
+        | "cancel what you're doing"
+        | "abort"
+        | "abort task"
+        | "abort the task"
+        | "取消" => Some(VoiceControlIntent::Cancel),
+        "pause"
+        | "pause task"
+        | "pause the task"
+        | "pause current task"
+        | "pause the current task"
+        | "pause what you're doing"
+        | "hold on"
+        | "暂停" => Some(VoiceControlIntent::Pause),
+        "continue"
+        | "resume"
+        | "resume task"
+        | "resume the task"
+        | "resume current task"
+        | "resume the current task"
+        | "continue task"
+        | "continue the task"
+        | "go ahead"
+        | "继续" => Some(VoiceControlIntent::Resume),
+        "status"
+        | "task status"
+        | "current task status"
+        | "what is the status"
+        | "what's the status"
+        | "what is the task status"
+        | "what's the task status"
+        | "what is the current task status"
+        | "what's the current task status"
+        | "tell me the status"
+        | "tell me the task status"
+        | "tell me the current task status"
+        | "check status"
+        | "check task status"
+        | "progress"
+        | "状态" => Some(VoiceControlIntent::Status),
+        "repeat"
+        | "say that again"
+        | "repeat last response"
+        | "repeat the last response"
+        | "repeat that"
+        | "重复" => Some(VoiceControlIntent::Repeat),
         _ => None,
     }
 }
@@ -1713,8 +1763,16 @@ impl Owner {
                         let _ = self.events.send(SessionEvent::Text(msg.clone()));
                         self.speak_local(&msg);
                     } else if self.status.state == Paused {
+                        let paused_goal = (self.task.phase() == crate::control::TaskPhase::Paused)
+                            .then(|| self.task.snapshot().goal)
+                            .flatten();
                         let _ = self.resume().await;
-                        let msg = "Resumed.".to_owned();
+                        let msg = match paused_goal {
+                            Some(goal) => format!(
+                                "Resumed. Interrupted task \"{goal}\" saved at checkpoint; say what to do next or recover it."
+                            ),
+                            None => "Resumed.".to_owned(),
+                        };
                         let _ = self.events.send(SessionEvent::Text(msg.clone()));
                         self.speak_local(&msg);
                     }

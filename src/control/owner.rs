@@ -1403,8 +1403,16 @@ impl Owner {
                         snap.completed_checkpoints,
                         step_idx,
                         Some(reason.clone()),
-                        recoverable,
+                        recoverable && disp != RetryDisposition::Exhausted,
                     );
+                }
+                if disp == RetryDisposition::Exhausted
+                    && reply.tool.is_some()
+                    && matches!(result, Ok(ResultMsg::Failed(_)))
+                {
+                    result = Ok(ResultMsg::Failed(format!(
+                        "{reason} (step retry budget exhausted; choose a different safe approach or report failure)"
+                    )));
                 }
             }
             Err(error) => {
@@ -1431,7 +1439,7 @@ impl Owner {
                         snap.completed_checkpoints,
                         step_idx,
                         Some(msg),
-                        recoverable,
+                        recoverable && disp != RetryDisposition::Exhausted,
                     );
                 }
             }

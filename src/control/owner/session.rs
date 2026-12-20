@@ -274,6 +274,17 @@ impl Owner {
                     None,
                     "Session paused",
                 );
+                if snap.phase == crate::control::TaskPhase::Paused
+                    && let (Some(store), Some(plan)) = (&self.task_store, self.task.plan())
+                {
+                    let _ = store.save_checkpoint(
+                        plan,
+                        snap.completed_checkpoints,
+                        snap.current_step,
+                        Some("Paused by user".into()),
+                        true,
+                    );
+                }
             }
         }
         self.cancel_tts();
@@ -535,11 +546,18 @@ impl Owner {
                 (crate::telemetry::audit::AuditEventKind::TaskFailed, err)
             }
             CommandOutcome::Cancelled | CommandOutcome::Stopped => {
-                self.task.cancel();
-                (
-                    crate::telemetry::audit::AuditEventKind::TaskCancelled,
-                    "Task cancelled".to_owned(),
-                )
+                if self.task.phase() == crate::control::TaskPhase::Paused {
+                    (
+                        crate::telemetry::audit::AuditEventKind::TaskPaused,
+                        "Task paused".to_owned(),
+                    )
+                } else {
+                    self.task.cancel();
+                    (
+                        crate::telemetry::audit::AuditEventKind::TaskCancelled,
+                        "Task cancelled".to_owned(),
+                    )
+                }
             }
         };
         let snap = self.task.snapshot();

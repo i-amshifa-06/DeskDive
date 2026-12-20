@@ -135,6 +135,7 @@ impl TaskTracker {
         self.current_step = None;
         self.completed_checkpoints = 0;
         self.last_error = None;
+        self.last_response = None;
         id
     }
 
