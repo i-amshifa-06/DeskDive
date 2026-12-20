@@ -62,6 +62,9 @@ impl LocalDecider {
             phrase = rest;
         }
         for prefix in [
+            "hey deskdive ",
+            "ok deskdive ",
+            "deskdive ",
             "could you ",
             "can you ",
             "please ",
@@ -165,6 +168,28 @@ fn instruction(phrase: &str) -> bool {
         "скопируй",
         "вставь",
         "перетащи",
+        "search",
+        "create",
+        "organize",
+        "research",
+        "explain",
+        "analyze",
+        "find",
+        "fix",
+        "take",
+        "write",
+        "build",
+        "make",
+        "run",
+        "show",
+        "describe",
+        "check",
+        "summarize",
+        "pause",
+        "resume",
+        "continue",
+        "status",
+        "repeat",
     ];
     phrase
         .split_whitespace()

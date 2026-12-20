@@ -135,6 +135,8 @@ pub(super) struct Owner {
     dialogue: Option<Dialogue>,
     speech: Option<Microphone>,
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
+    tts: Option<Arc<dyn crate::audio::tts::TtsBackend>>,
+    tts_task: Option<tokio::task::JoinHandle<()>>,
     runtime: ControlRuntime,
     muted: bool,
     authority: authority::Authority,
@@ -193,6 +195,10 @@ impl Owner {
                 retired_base.saturating_add(*current_meter) >= limit
             })
         });
+        let tts = runtime
+            .tts
+            .clone()
+            .or_else(|| crate::audio::tts::platform_tts(&config.tts));
         Self {
             outcomes: broadcast::channel(16).0,
             budget,
@@ -247,6 +253,8 @@ impl Owner {
             dialogue: None,
             speech: None,
             playback: None,
+            tts,
+            tts_task: None,
             runtime,
             muted: false,
             authority: authority::Authority::new(),

@@ -407,6 +407,7 @@ pub struct ControlStatus {
 #[derive(Clone, Debug)]
 pub struct ControlConfig {
     pub memory: crate::config::MemoryConfig,
+    pub tts: crate::config::TtsSettings,
     pub execution_mode: ExecutionMode,
     pub autonomy_tier: AutonomyTier,
     pub pacing: ActionPacing,
@@ -439,6 +440,7 @@ impl From<&crate::config::AppConfig> for ControlConfig {
     fn from(app: &crate::config::AppConfig) -> Self {
         Self {
             memory: app.memory.clone(),
+            tts: app.tts.clone(),
             motion_trail: app.ui.motion_trail,
             ..Self::from(&app.control)
         }
@@ -449,6 +451,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
     fn from(settings: &crate::config::ControlSettings) -> Self {
         Self {
             memory: Default::default(),
+            tts: Default::default(),
             execution_mode: settings.execution_mode,
             autonomy_tier: settings.autonomy_tier,
             pacing: settings.pacing,
@@ -577,6 +580,7 @@ pub struct ControlRuntime {
     pub session_meter: Option<crate::models::SessionMeter>,
     pub telemetry: Option<(Arc<dyn crate::telemetry::TelemetrySink>, String, String)>,
     pub tray: Option<Arc<dyn crate::tray::TrayHost>>,
+    pub tts: Option<Arc<dyn crate::audio::tts::TtsBackend>>,
     pub handle_panel_locally: bool,
 }
 
