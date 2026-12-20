@@ -581,3 +581,487 @@ speed = 4.0
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn voice_acceptance_phrasings_pause_checkpoint_and_retry_exhaustion_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(TaskStore::new(dir.path()).unwrap());
+    let audit_path = dir.path().join("audit").join("audit.jsonl");
+    let audit = Arc::new(AuditLog::with_file(&audit_path));
+    let tts = Arc::new(MockTts::default());
+    let vh = VoiceHarness::new();
+
+    let handle = ControlHandle::start_with_runtime(
+        ControlConfig {
+            autonomy_tier: AutonomyTier::PersonalAutonomous,
+            tts: TtsSettings {
+                enabled: true,
+                voice: Some("Microsoft David Desktop".into()),
+                speed: 1.0,
+            },
+            ..config()
+        },
+        vh.inner.clone(),
+        vh.inner.clone(),
+        Some(vh.clone()),
+        ModelBundle {
+            decider: Arc::new(LocalDecider::default()),
+            speech: vh.clone(),
+            brain: vh.clone(),
+            motor: vh.inner.clone(),
+            verify: vh.inner.clone(),
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                ..Default::default()
+            },
+        },
+        ControlRuntime {
+            tts: Some(tts.clone()),
+            task_store: Some(store.clone()),
+            audit_log: Some(audit.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut events = handle.events().await.unwrap();
+
+    // TEST 9 phrasing: "Tell me the current task status." is handled locally without launching Brain.
+    vh.send_speech(SpeechEvent::Final(
+        "Tell me the current task status.".into(),
+    ));
+    let mut saw_status = false;
+    for _ in 0..20 {
+        if let Ok(Ok(SessionEvent::Text(t))) =
+            timeout(Duration::from_millis(100), events.recv()).await
+            && t.contains("Task status:")
+        {
+            saw_status = true;
+            break;
+        }
+    }
+    assert!(
+        saw_status,
+        "TEST 9 status phrasing should reply with task status locally"
+    );
+    assert_eq!(vh.brain_txs.lock().unwrap().len(), 0);
+
+    // Start an active voice task so pausing mid-flight saves a recoverable checkpoint.
+    vh.send_speech(SpeechEvent::SpeechStarted);
+    vh.send_speech(SpeechEvent::Final(
+        "Hey DeskDive, create folder DeskDiveTest on Desktop".into(),
+    ));
+    vh.send_speech(SpeechEvent::SpeechEnded);
+    for _ in 0..40 {
+        if !vh.brain_txs.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(vh.brain_txs.lock().unwrap().len(), 1);
+
+    // TEST 6 phrasing while active task is running: "Pause."
+    vh.send_speech(SpeechEvent::Final("Pause.".into()));
+    for _ in 0..30 {
+        if handle.status().await.unwrap().state == SessionState::Paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
+    assert_eq!(handle.task_status().await.unwrap().phase, TaskPhase::Paused);
+    assert!(
+        store.recoverable_checkpoint().unwrap().is_some(),
+        "pausing an active task must persist a recoverable checkpoint"
+    );
+
+    // TEST 7 phrasing: "Resume."
+    vh.send_speech(SpeechEvent::Final("Resume.".into()));
+    let mut saw_resume_note = false;
+    for _ in 0..30 {
+        if handle.status().await.unwrap().state != SessionState::Paused {
+            if let Ok(Ok(SessionEvent::Text(t))) =
+                timeout(Duration::from_millis(50), events.recv()).await
+                && t.contains("Resumed.")
+            {
+                saw_resume_note = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(matches!(
+        handle.status().await.unwrap().state,
+        SessionState::Ready | SessionState::Listening
+    ));
+    assert!(saw_resume_note);
+
+    // Ordinary prompt containing "stop" does NOT falsely trigger emergency stop.
+    vh.send_speech(SpeechEvent::SpeechStarted);
+    vh.send_speech(SpeechEvent::Final("Search for Python stop words".into()));
+    vh.send_speech(SpeechEvent::SpeechEnded);
+    for _ in 0..40 {
+        if vh.brain_txs.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        vh.brain_txs.lock().unwrap().len(),
+        2,
+        "normal prompt containing word 'stop' must reach Brain instead of halting"
+    );
+
+    // TEST 8 phrasing while running: "Cancel the current task."
+    vh.send_speech(SpeechEvent::Final("Cancel the current task.".into()));
+    for _ in 0..30 {
+        if handle.status().await.unwrap().state == SessionState::Paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        handle.task_status().await.unwrap().phase,
+        TaskPhase::Cancelled
+    );
+
+    // Bounded retry exhaustion check on TaskTracker.
+    let mut tracker = TaskTracker::default();
+    tracker.begin_task("Launch Chrome");
+    tracker.push_step("Click Chrome", "autonomous");
+    assert!(matches!(
+        tracker.record_failure("Stale observation", true),
+        RetryDisposition::Retry {
+            attempt: 1,
+            max_retries: 2
+        }
+    ));
+    assert!(matches!(
+        tracker.record_failure("Stale observation", true),
+        RetryDisposition::Retry {
+            attempt: 2,
+            max_retries: 2
+        }
+    ));
+    assert_eq!(
+        tracker.record_failure("Stale observation", true),
+        RetryDisposition::Exhausted
+    );
+    assert!(
+        deskdive::control::task::TaskSnapshot::from(tracker.snapshot())
+            .last_error
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn acceptance_scenarios_1_through_10_and_safety_gates_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(TaskStore::new(dir.path()).unwrap());
+    let audit_path = dir.path().join("audit").join("audit.jsonl");
+    let audit = Arc::new(AuditLog::with_file(&audit_path));
+    let tts = Arc::new(MockTts::default());
+    let vh = VoiceHarness::new();
+
+    let handle = ControlHandle::start_with_runtime(
+        ControlConfig {
+            autonomy_tier: AutonomyTier::PersonalAutonomous,
+            action_block_enabled: true,
+            tts: TtsSettings {
+                enabled: true,
+                voice: Some("Microsoft David Desktop".into()),
+                speed: 1.0,
+            },
+            ..config()
+        },
+        vh.inner.clone(),
+        vh.inner.clone(),
+        Some(vh.clone()),
+        ModelBundle {
+            decider: Arc::new(LocalDecider::default()),
+            speech: vh.clone(),
+            brain: vh.clone(),
+            motor: vh.inner.clone(),
+            verify: vh.inner.clone(),
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                ..Default::default()
+            },
+        },
+        ControlRuntime {
+            tts: Some(tts.clone()),
+            task_store: Some(store.clone()),
+            audit_log: Some(audit.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut events = handle.events().await.unwrap();
+
+    // Helper: send voice command, wait for next Brain turn, feed Update(s), finish Brain turn.
+    async fn run_voice_task(
+        vh: &VoiceHarness,
+        handle: &ControlHandle,
+        turn_idx: usize,
+        prompt: &str,
+        updates: Vec<Update>,
+        reply_text: &str,
+    ) {
+        vh.send_speech(SpeechEvent::SpeechStarted);
+        vh.send_speech(SpeechEvent::Final(prompt.into()));
+        vh.send_speech(SpeechEvent::SpeechEnded);
+        for _ in 0..50 {
+            if vh.brain_txs.lock().unwrap().len() >= turn_idx + 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(vh.brain_txs.lock().unwrap().len(), turn_idx + 1);
+        let brain_tx = vh.brain_txs.lock().unwrap()[turn_idx].clone();
+        for (idx, update) in updates.into_iter().enumerate() {
+            let status = handle.status().await.unwrap();
+            let mut env = envelope(&status);
+            env.command_id = format!("t{turn_idx}-cmd-{idx}");
+            let before_inputs = vh.brain_inputs.lock().unwrap().len();
+            brain_tx
+                .unbounded_send(BrainEvent::Update {
+                    envelope: env,
+                    update,
+                })
+                .unwrap();
+            for _ in 0..60 {
+                if vh
+                    .brain_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .skip(before_inputs)
+                    .any(|i| matches!(i, BrainInput::ToolResult { .. }))
+                {
+                    break;
+                }
+                assert_ne!(
+                    handle.status().await.unwrap().state,
+                    SessionState::Reviewing,
+                    "routine scenario `{prompt}` must execute without confirmation prompts"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        brain_tx
+            .unbounded_send(BrainEvent::TextDelta(reply_text.into()))
+            .unwrap();
+        brain_tx.unbounded_send(BrainEvent::Finished).unwrap();
+        for _ in 0..50 {
+            if matches!(
+                handle.status().await.unwrap().state,
+                SessionState::Ready | SessionState::Listening
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // TEST 1: "Hey DeskDive, open Notepad."
+    run_voice_task(
+        &vh,
+        &handle,
+        0,
+        "Hey DeskDive, open Notepad.",
+        vec![Update::SemanticAction {
+            intent: "open_app".into(),
+            target: "notepad.exe".into(),
+            expected_effect: "Launch Notepad".into(),
+        }],
+        "Opened Notepad.",
+    )
+    .await;
+
+    // TEST 2: "Search for Python tutorials in Chrome." (multi-step block without re-prompting)
+    run_voice_task(
+        &vh,
+        &handle,
+        1,
+        "Search for Python tutorials in Chrome.",
+        vec![Update::Block(
+            ActionBlock::new(vec![
+                ActionBlockStep::TypeText {
+                    text: "Python tutorials\n".into(),
+                },
+                ActionBlockStep::PressKey {
+                    chord: vec!["Enter".into()],
+                },
+            ])
+            .unwrap(),
+        )],
+        "Searched for Python tutorials in Chrome.",
+    )
+    .await;
+
+    // TEST 3: "Create a folder named DeskDiveTest on my Desktop."
+    run_voice_task(
+        &vh,
+        &handle,
+        2,
+        "Create a folder named DeskDiveTest on my Desktop.",
+        vec![Update::Ready(Action::Text("mkdir DeskDiveTest\n".into()))],
+        "Created DeskDiveTest folder.",
+    )
+    .await;
+
+    // TEST 4: "Create a Python file containing Hello World."
+    run_voice_task(
+        &vh,
+        &handle,
+        3,
+        "Create a Python file containing Hello World.",
+        vec![Update::Ready(Action::Text(
+            "print(\"Hello World\")\n".into(),
+        ))],
+        "Created Hello World Python file.",
+    )
+    .await;
+
+    // TEST 5: "Explain what is currently displayed on my screen."
+    run_voice_task(
+        &vh,
+        &handle,
+        4,
+        "Explain what is currently displayed on my screen.",
+        vec![],
+        "You have Notepad and Chrome visible.",
+    )
+    .await;
+    assert_eq!(
+        handle.task_status().await.unwrap().last_response.as_deref(),
+        Some("You have Notepad and Chrome visible.")
+    );
+    assert!(
+        tts.spoken
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(msg, _, _)| msg == "You have Notepad and Chrome visible.")
+    );
+
+    // TEST 6, 7, 8, 9, 10: Pause -> Resume -> Cancel -> Status -> Stop immediately
+    vh.send_speech(SpeechEvent::SpeechStarted);
+    vh.send_speech(SpeechEvent::Final("Run a multi-step check".into()));
+    vh.send_speech(SpeechEvent::SpeechEnded);
+    for _ in 0..40 {
+        if vh.brain_txs.lock().unwrap().len() >= 6 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    vh.send_speech(SpeechEvent::Final("Pause.".into()));
+    for _ in 0..30 {
+        if handle.status().await.unwrap().state == SessionState::Paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
+    assert_eq!(handle.task_status().await.unwrap().phase, TaskPhase::Paused);
+
+    vh.send_speech(SpeechEvent::Final("Resume.".into()));
+    for _ in 0..30 {
+        if handle.status().await.unwrap().state != SessionState::Paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(matches!(
+        handle.status().await.unwrap().state,
+        SessionState::Ready | SessionState::Listening
+    ));
+
+    vh.send_speech(SpeechEvent::Final(
+        "Tell me the current task status.".into(),
+    ));
+    let mut got_status = false;
+    for _ in 0..20 {
+        if let Ok(Ok(SessionEvent::Text(t))) =
+            timeout(Duration::from_millis(100), events.recv()).await
+            && t.contains("Task status:")
+        {
+            got_status = true;
+            break;
+        }
+    }
+    assert!(got_status);
+
+    vh.send_speech(SpeechEvent::Final("Cancel the current task.".into()));
+    for _ in 0..30 {
+        if handle.task_status().await.unwrap().phase == TaskPhase::Cancelled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        handle.task_status().await.unwrap().phase,
+        TaskPhase::Cancelled
+    );
+
+    // Safe confirmation-required + always-protected enforcement after resume.
+    vh.send_speech(SpeechEvent::Final("Resume.".into()));
+    for _ in 0..30 {
+        if handle.status().await.unwrap().state != SessionState::Paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let protected_res = handle
+        .submit(
+            envelope(&handle.status().await.unwrap()),
+            Update::Ready(Action::Text(
+                "Set-MpPreference -DisableRealtimeMonitoring $true".into(),
+            )),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        protected_res,
+        ResultMsg::Failed(ref msg) if msg.contains("Blocked security-critical operation")
+    ));
+    let confirm_res = handle
+        .submit(
+            envelope(&handle.status().await.unwrap()),
+            Update::Ready(Action::Key {
+                chord: vec!["Delete".into()],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(confirm_res, ResultMsg::Nack { .. }));
+    assert_eq!(
+        handle.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
+
+    // TEST 10: "Stop immediately." even while Reviewing confirmation!
+    vh.send_speech(SpeechEvent::Final("Stop immediately.".into()));
+    for _ in 0..30 {
+        if handle.status().await.unwrap().state == SessionState::Terminated {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        handle.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+    let entries = handle.audit_entries().await.unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.kind == AuditEventKind::EmergencyStop)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.risk.as_deref() == Some("always_protected"))
+    );
+}
