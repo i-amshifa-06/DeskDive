@@ -437,8 +437,6 @@ fn protected_text_reason(text: &str) -> Option<&'static str> {
         &lower,
         &[
             "diskpart",
-            "wipefs",
-            "mkfs",
             "bcdedit /delete",
             "cipher /w",
             "format c:",
@@ -453,7 +451,9 @@ fn protected_text_reason(text: &str) -> Option<&'static str> {
             "del /s /q c:\\windows",
             "takeown /f c:\\windows",
         ],
-    ) {
+    ) || (contains_any(&lower, &["mkfs", "wipefs"])
+        && contains_any(&lower, &["/dev/sd", "/dev/nvme", "/dev/vd", "/dev/hd"]))
+    {
         return Some("Blocked security-critical operation: destructive system command");
     }
     None
