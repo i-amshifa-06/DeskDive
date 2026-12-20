@@ -865,7 +865,15 @@ impl Owner {
     pub(super) fn prepare_brain(&mut self, input: BrainInput, reply: Option<Reply<()>>) {
         self.hud_command = match &input {
             BrainInput::Text(text) => {
-                self.task.begin_task(text);
+                let id = self.task.begin_task(text);
+                self.audit.record(
+                    &self.status.session_id,
+                    Some(&id),
+                    crate::telemetry::audit::AuditEventKind::TaskCreated,
+                    None,
+                    None,
+                    text,
+                );
                 Some(Arc::from(text.as_str()))
             }
             _ => None,

@@ -97,6 +97,15 @@ impl Owner {
         self.status.state = Reviewing;
         self.status.review_id = Some(review_id);
         self.task.mark_waiting_for_approval();
+        let snap = self.task.snapshot();
+        self.audit.record(
+            &self.status.session_id,
+            snap.task_id.as_deref(),
+            crate::telemetry::audit::AuditEventKind::ApprovalDecision,
+            snap.current_step,
+            Some("confirmation_required"),
+            &format!("Review {review_id} requested"),
+        );
         let original_bounds = if reply.caller.is_some() {
             self.client_observation.as_ref().or(self.last.as_ref())
         } else {
@@ -301,6 +310,15 @@ impl Owner {
                     && approval.presentation_id() == pending.prompt.presentation_id
                     && Instant::now() < pending.prompt.deadline =>
             {
+                let snap = self.task.snapshot();
+                self.audit.record(
+                    &self.status.session_id,
+                    snap.task_id.as_deref(),
+                    crate::telemetry::audit::AuditEventKind::ApprovalDecision,
+                    snap.current_step,
+                    Some("confirmation_required"),
+                    &format!("Review {} approved", approval.review_id()),
+                );
                 self.status.state = Running;
                 self.confirm_grace_until = Some(Instant::now() + self.config.post_confirm_grace);
                 self.execute(pending.update, reply, Some((approval, pin)));

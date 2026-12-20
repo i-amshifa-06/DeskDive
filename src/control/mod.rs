@@ -535,6 +535,8 @@ impl CommandReply {
 enum Control {
     Status(Reply<ControlStatus>),
     TaskStatus(Reply<TaskSnapshot>),
+    AuditEntries(Reply<Vec<crate::telemetry::audit::AuditEntry>>),
+    RecoverTask(Reply<Option<TaskSnapshot>>),
     ClientStatus(Reply<ControlStatus>),
     Subscribe(Reply<broadcast::Receiver<SessionEvent>>),
     Command(CommandOrigin, String, CommandReply),
@@ -581,6 +583,8 @@ pub struct ControlRuntime {
     pub telemetry: Option<(Arc<dyn crate::telemetry::TelemetrySink>, String, String)>,
     pub tray: Option<Arc<dyn crate::tray::TrayHost>>,
     pub tts: Option<Arc<dyn crate::audio::tts::TtsBackend>>,
+    pub task_store: Option<Arc<crate::config::task_store::TaskStore>>,
+    pub audit_log: Option<Arc<crate::telemetry::audit::AuditLog>>,
     pub handle_panel_locally: bool,
 }
 
@@ -668,6 +672,16 @@ impl ControlHandle {
 
     pub async fn task_status(&self) -> Result<TaskSnapshot, ControlError> {
         ask(&self.controls, Control::TaskStatus).await
+    }
+
+    pub async fn audit_entries(
+        &self,
+    ) -> Result<Vec<crate::telemetry::audit::AuditEntry>, ControlError> {
+        ask(&self.controls, Control::AuditEntries).await
+    }
+
+    pub async fn recover_latest_task(&self) -> Result<Option<TaskSnapshot>, ControlError> {
+        ask(&self.controls, Control::RecoverTask).await
     }
 
     /// The implicit MCP envelope must name the client's view during dialogue.

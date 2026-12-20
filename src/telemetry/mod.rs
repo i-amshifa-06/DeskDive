@@ -4,6 +4,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
+pub mod audit;
 pub mod history;
 pub mod ledger;
 pub mod pricing;

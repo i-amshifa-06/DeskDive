@@ -64,7 +64,7 @@ pub struct MemoryStore {
     profile: MemoryProfileId,
 }
 
-fn contains_sensitive_memory(text: &str) -> bool {
+pub(crate) fn contains_sensitive_memory(text: &str) -> bool {
     if super::looks_secret(text) {
         return true;
     }
@@ -90,22 +90,7 @@ fn contains_sensitive_memory(text: &str) -> bool {
                 .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
                 .next()
                 .unwrap_or_default();
-            matches!(
-                key,
-                "password"
-                    | "passwd"
-                    | "passphrase"
-                    | "secret"
-                    | "api_key"
-                    | "apikey"
-                    | "token"
-                    | "access_token"
-                    | "auth_token"
-                    | "authorization"
-                    | "refresh_token"
-                    | "private_key"
-                    | "client_secret"
-            )
+            super::is_sensitive_key(key)
         })
     })
 }

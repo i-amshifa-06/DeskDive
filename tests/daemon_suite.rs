@@ -1076,6 +1076,7 @@ async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
         session_meter: None,
         tray: None,
         handle_panel_locally: false,
+        ..Default::default()
     };
     let mut default_models = build_models(&RoutingConfig::default()).unwrap();
     default_models.brain = metered.clone();

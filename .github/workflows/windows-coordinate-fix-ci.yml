@@ -4,6 +4,7 @@ name: Windows Coordinate Fix CI
   push:
     branches:
       - fix/gemini-normalized-coordinates
+      - feat/personal-autonomous-mode
   pull_request:
     branches:
       - main
@@ -37,12 +38,19 @@ jobs:
       - name: Check Windows target compilation
         run: cargo check --locked --target x86_64-pc-windows-msvc
 
-      - name: Run coordinate, Gemini HTTP, and Win32 plan tests
+      - name: Run coordinate, autonomy, Gemini HTTP, and Win32 plan tests
         run: |
           cargo test --locked --target x86_64-pc-windows-msvc --lib models::brain::tools::tests
+          cargo test --locked --target x86_64-pc-windows-msvc --lib control::gate::tests
+          cargo test --locked --target x86_64-pc-windows-msvc --lib control::task::tests
+          cargo test --locked --target x86_64-pc-windows-msvc --lib audio::tts::tests
           cargo test --locked --target x86_64-pc-windows-msvc --lib desktop::geometry::tests
           cargo test --locked --target x86_64-pc-windows-msvc --lib desktop::win32_plan::tests
-          cargo test --locked --target x86_64-pc-windows-msvc --lib control::gate::tests
+          cargo test --locked --target x86_64-pc-windows-msvc --test autonomy_policy_suite
+          cargo test --locked --target x86_64-pc-windows-msvc --test personal_assistant_suite
+          cargo test --locked --target x86_64-pc-windows-msvc --test safety_v04_suite
+          cargo test --locked --target x86_64-pc-windows-msvc --test block_suite
+          cargo test --locked --target x86_64-pc-windows-msvc --test config_v04_suite
           cargo test --locked --target x86_64-pc-windows-msvc --test models_brain_suite gemini_http_preserves_signed_calls_and_sends_only_the_current_frame
           cargo test --locked --target x86_64-pc-windows-msvc --test native_win32_suite
 

@@ -94,6 +94,14 @@ impl TaskTracker {
         self.phase
     }
 
+    pub fn plan(&self) -> Option<TaskPlan> {
+        Some(TaskPlan {
+            task_id: self.task_id.clone()?,
+            goal: self.goal.clone()?,
+            steps: self.steps.clone(),
+        })
+    }
+
     pub fn snapshot(&self) -> TaskSnapshot {
         TaskSnapshot {
             task_id: self.task_id.clone(),
