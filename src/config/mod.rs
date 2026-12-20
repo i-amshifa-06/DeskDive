@@ -18,6 +18,7 @@ pub mod legacy;
 pub mod memory;
 pub mod migrate;
 pub mod persist;
+pub mod task_store;
 
 pub use credentials::{CredentialsStore, EnvFileStore, SecretSource, SecretValue};
 pub use memory::{
@@ -416,6 +417,30 @@ fn looks_secret(value: &str) -> bool {
         })
 }
 
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "gemini_api_key"
+            | "deepseek_api_key"
+            | "openai_api_key"
+            | "anthropic_api_key"
+            | "dashscope_api_key"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "auth_token"
+            | "authorization"
+            | "refresh_token"
+            | "private_key"
+            | "client_secret"
+    )
+}
+
 /// Mask literal API keys, bearer tokens, private-key blocks, and credential assignments.
 pub fn redact_sensitive(text: &str) -> String {
     let mut lines = Vec::new();
@@ -440,30 +465,8 @@ pub fn redact_sensitive(text: &str) -> String {
                 .trim_end_matches(['\'', '"'])
                 .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
                 .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            matches!(
-                key.as_str(),
-                "gemini_api_key"
-                    | "deepseek_api_key"
-                    | "openai_api_key"
-                    | "anthropic_api_key"
-                    | "dashscope_api_key"
-                    | "password"
-                    | "passwd"
-                    | "passphrase"
-                    | "secret"
-                    | "api_key"
-                    | "apikey"
-                    | "token"
-                    | "access_token"
-                    | "auth_token"
-                    | "authorization"
-                    | "refresh_token"
-                    | "private_key"
-                    | "client_secret"
-            )
-            .then_some((pos, sep))
+                .unwrap_or_default();
+            is_sensitive_key(key).then_some((pos, sep))
         }) {
             let value = line[pos + sep.len()..].trim();
             if !value.is_empty() && value != "\"\"" && value != "''" {

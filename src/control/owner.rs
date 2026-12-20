@@ -153,6 +153,8 @@ pub(super) struct Owner {
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
     task: TaskTracker,
+    audit: Arc<crate::telemetry::audit::AuditLog>,
+    task_store: Option<Arc<crate::config::task_store::TaskStore>>,
 }
 
 impl Owner {
@@ -199,6 +201,8 @@ impl Owner {
             .tts
             .clone()
             .or_else(|| crate::audio::tts::platform_tts(&config.tts));
+        let audit = runtime.audit_log.clone().unwrap_or_default();
+        let task_store = runtime.task_store.clone();
         Self {
             outcomes: broadcast::channel(16).0,
             budget,
@@ -271,6 +275,8 @@ impl Owner {
             last_usage: crate::models::brain::Usage::default(),
             active_step: None,
             task: TaskTracker::default(),
+            audit,
+            task_store,
         }
     }
 
@@ -531,6 +537,33 @@ impl Owner {
             }
             Control::TaskStatus(reply) => {
                 let _ = reply.send(Ok(self.task.snapshot()));
+            }
+            Control::AuditEntries(reply) => {
+                let _ = reply.send(Ok(self.audit.entries()));
+            }
+            Control::RecoverTask(reply) => {
+                let recovered = if let Some(store) = &self.task_store {
+                    match store.recoverable_checkpoint() {
+                        Ok(Some(cp)) => {
+                            let task_id = cp.plan.task_id.clone();
+                            self.task
+                                .restore_checkpoint(cp.plan, cp.completed_checkpoints);
+                            self.audit.record(
+                                &self.status.session_id,
+                                Some(&task_id),
+                                crate::telemetry::audit::AuditEventKind::TaskRecovered,
+                                self.task.snapshot().current_step,
+                                None,
+                                "Recovered task checkpoint",
+                            );
+                            Some(self.task.snapshot())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let _ = reply.send(Ok(recovered));
             }
             Control::ClientStatus(reply) => {
                 let mut status = self.status_snapshot();
@@ -1284,6 +1317,15 @@ impl Owner {
             return;
         }
         if let Some(reason) = gate::protected_reason(&update) {
+            let snap = self.task.snapshot();
+            self.audit.record(
+                &self.status.session_id,
+                snap.task_id.as_deref(),
+                crate::telemetry::audit::AuditEventKind::ApprovalDecision,
+                snap.current_step,
+                Some("always_protected"),
+                reason,
+            );
             self.respond(reply, Ok(ResultMsg::Failed(reason.into())));
             return;
         }
@@ -1307,25 +1349,91 @@ impl Owner {
         mut result: Result<ResultMsg, ControlError>,
     ) {
         self.finalize_active_step(&result);
+        let step_idx = self.task.snapshot().current_step;
+        let task_id = self.task.snapshot().task_id;
         match &result {
             Ok(ResultMsg::Verified(Evidence {
-                verdict: Verdict::Confirmed { .. },
+                verdict: Verdict::Confirmed { reason },
                 ..
-            }))
-            | Ok(ResultMsg::Executed { .. })
+            })) => {
+                self.audit.record(
+                    &self.status.session_id,
+                    task_id.as_deref(),
+                    crate::telemetry::audit::AuditEventKind::ActionResult,
+                    step_idx,
+                    None,
+                    &format!("verified: {reason}"),
+                );
+                self.task.complete_current_step();
+            }
+            Ok(ResultMsg::Executed { .. })
             | Ok(ResultMsg::Block(BlockOutcome::Completed { .. })) => {
+                self.audit.record(
+                    &self.status.session_id,
+                    task_id.as_deref(),
+                    crate::telemetry::audit::AuditEventKind::ActionResult,
+                    step_idx,
+                    None,
+                    "executed",
+                );
                 self.task.complete_current_step();
             }
             Ok(ResultMsg::Failed(reason))
             | Ok(ResultMsg::AppliedUnverified { reason, .. })
             | Ok(ResultMsg::Block(BlockOutcome::Aborted { reason, .. })) => {
                 let recoverable = task::is_recoverable_reason(reason);
-                let _ = self.task.record_failure(reason, recoverable);
+                let disp = self.task.record_failure(reason, recoverable);
+                let kind = if matches!(disp, RetryDisposition::Retry { .. }) {
+                    crate::telemetry::audit::AuditEventKind::RetryScheduled
+                } else {
+                    crate::telemetry::audit::AuditEventKind::ActionResult
+                };
+                self.audit.record(
+                    &self.status.session_id,
+                    task_id.as_deref(),
+                    kind,
+                    step_idx,
+                    None,
+                    reason,
+                );
+                if let (Some(store), Some(plan)) = (&self.task_store, self.task.plan()) {
+                    let snap = self.task.snapshot();
+                    let _ = store.save_checkpoint(
+                        plan,
+                        snap.completed_checkpoints,
+                        step_idx,
+                        Some(reason.clone()),
+                        recoverable,
+                    );
+                }
             }
             Err(error) => {
                 let msg = error.to_string();
                 let recoverable = task::is_recoverable_reason(&msg);
-                let _ = self.task.record_failure(&msg, recoverable);
+                let disp = self.task.record_failure(&msg, recoverable);
+                let kind = if matches!(disp, RetryDisposition::Retry { .. }) {
+                    crate::telemetry::audit::AuditEventKind::RetryScheduled
+                } else {
+                    crate::telemetry::audit::AuditEventKind::ActionResult
+                };
+                self.audit.record(
+                    &self.status.session_id,
+                    task_id.as_deref(),
+                    kind,
+                    step_idx,
+                    None,
+                    &msg,
+                );
+                if let (Some(store), Some(plan)) = (&self.task_store, self.task.plan()) {
+                    let snap = self.task.snapshot();
+                    let _ = store.save_checkpoint(
+                        plan,
+                        snap.completed_checkpoints,
+                        step_idx,
+                        Some(msg),
+                        recoverable,
+                    );
+                }
             }
             _ => {}
         }
@@ -1375,7 +1483,16 @@ impl Owner {
         };
         let step_desc = gate::summary(&update);
         if reply.tool.is_some() || self.instant_turn {
-            self.task.push_step(&step_desc, risk_label);
+            let idx = self.task.push_step(&step_desc, risk_label);
+            let task_id = self.task.snapshot().task_id;
+            self.audit.record(
+                &self.status.session_id,
+                task_id.as_deref(),
+                crate::telemetry::audit::AuditEventKind::ActionAttempted,
+                Some(idx),
+                Some(risk_label),
+                &step_desc,
+            );
         }
         self.active_command = reply.active_tool();
         let admission = admission::SafetyAdmission {

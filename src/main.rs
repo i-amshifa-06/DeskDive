@@ -227,12 +227,22 @@ fn bind_runtime(
         ),
         BrainPlan::Disabled => ("disabled", "unknown", None),
     };
+    let task_store = default_config_dir()
+        .and_then(|root| deskdive::config::task_store::TaskStore::new(root).ok())
+        .map(Arc::new);
+    let audit_log = default_config_dir().map(|root| {
+        Arc::new(deskdive::telemetry::audit::AuditLog::with_file(
+            root.join("audit").join("audit.jsonl"),
+        ))
+    });
     let runtime = ControlRuntime {
         pricing: Some(Arc::new(move |usage| {
             tariff.map(|rate| rate.quote_micro_usd(&usage))
         })),
         session_meter: Some(meter),
         telemetry: Some((ledger, sanitized_id(provider), sanitized_id(model))),
+        task_store,
+        audit_log,
         ..Default::default()
     };
     Ok((models, runtime, plan.decide))

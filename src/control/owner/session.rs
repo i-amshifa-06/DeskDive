@@ -254,8 +254,26 @@ impl Owner {
             self.voice_grant = None;
             if state == Terminated {
                 self.task.cancel();
+                let snap = self.task.snapshot();
+                self.audit.record(
+                    &self.status.session_id,
+                    snap.task_id.as_deref(),
+                    crate::telemetry::audit::AuditEventKind::EmergencyStop,
+                    snap.current_step,
+                    None,
+                    "Session stopped",
+                );
             } else if state == Paused {
                 self.task.pause();
+                let snap = self.task.snapshot();
+                self.audit.record(
+                    &self.status.session_id,
+                    snap.task_id.as_deref(),
+                    crate::telemetry::audit::AuditEventKind::TaskPaused,
+                    snap.current_step,
+                    None,
+                    "Session paused",
+                );
             }
         }
         self.cancel_tts();
@@ -497,9 +515,15 @@ impl Owner {
 
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
-        match self.turn_outcome {
-            CommandOutcome::Completed | CommandOutcome::Planned => {
+        let (audit_kind, audit_detail) = match self.turn_outcome {
+            CommandOutcome::Completed
+            | CommandOutcome::Planned
+            | CommandOutcome::AppliedUnverified => {
                 self.task.finish_completed(None);
+                (
+                    crate::telemetry::audit::AuditEventKind::TaskCompleted,
+                    "Task completed".to_owned(),
+                )
             }
             CommandOutcome::Failed => {
                 let err = self
@@ -508,12 +532,41 @@ impl Owner {
                     .last_error
                     .unwrap_or_else(|| "Task failed".into());
                 self.task.finish_failed(&err);
+                (crate::telemetry::audit::AuditEventKind::TaskFailed, err)
             }
             CommandOutcome::Cancelled | CommandOutcome::Stopped => {
                 self.task.cancel();
+                (
+                    crate::telemetry::audit::AuditEventKind::TaskCancelled,
+                    "Task cancelled".to_owned(),
+                )
             }
-            CommandOutcome::AppliedUnverified => {
-                self.task.finish_completed(None);
+        };
+        let snap = self.task.snapshot();
+        if let Some(task_id) = snap.task_id.clone() {
+            self.audit.record(
+                &self.status.session_id,
+                Some(&task_id),
+                audit_kind,
+                snap.current_step,
+                None,
+                &audit_detail,
+            );
+            if let Some(store) = &self.task_store {
+                let failed_step = if matches!(snap.phase, TaskPhase::Failed | TaskPhase::Paused) {
+                    snap.current_step
+                } else {
+                    None
+                };
+                let _ = store.record_task_outcome(
+                    task_id,
+                    snap.goal.as_deref().unwrap_or("desktop command"),
+                    snap.phase,
+                    snap.completed_checkpoints,
+                    snap.total_steps,
+                    failed_step,
+                    snap.last_response,
+                );
             }
         }
         let turn = self.turn.take();
