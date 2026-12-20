@@ -15,6 +15,8 @@ use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
 
 pub(crate) const OPERATIONAL: bool = true;
 
+const AUTONOMOUS_TASK_INSTRUCTION: &str = "For multi-step desktop tasks, decompose the request into sequential steps, execute routine actions directly (preferring semantic_action for launch_app/open_url/focus_window and action_block for short low-risk step sequences when enabled), inspect the updated screenshot to verify progress, recover cleanly from transient target misses using updated coordinates, and report concise completion results rather than giving manual instructions.";
+
 pub(in crate::models) type GeminiHttp = Client<Gemini>;
 #[derive(Clone)]
 pub(in crate::models) struct Gemini;
@@ -107,9 +109,11 @@ impl Codec for Gemini {
             "contents":history.iter().chain(turn).collect::<Vec<_>>(),
             "tools":[{"functionDeclarations":tools}]
         });
+        let mut parts = vec![json!({"text": AUTONOMOUS_TASK_INSTRUCTION})];
         if !epoch.prefix.is_empty() {
-            body["systemInstruction"] = json!({"parts":[{"text":epoch.prefix}]});
+            parts.push(json!({"text": epoch.prefix}));
         }
+        body["systemInstruction"] = json!({"parts": parts});
         cfg.transport.post("").json(&body)
     }
 

@@ -137,6 +137,7 @@ impl Owner {
             self.authority.reactivate();
             self.progress = gate::ProgressGuard::default();
             self.status.state = Ready;
+            self.task.resume();
             self.listen();
             self.present().await?;
         }
@@ -201,6 +202,7 @@ impl Owner {
         self.hud_command = None;
         self.instant_turn = false;
         self.takeover_until = None;
+        self.confirm_grace_until = None;
         self.status.generation_id += 1;
     }
 
@@ -245,6 +247,11 @@ impl Owner {
         if matches!(state, Paused | Terminated | Editing) {
             self.authority.revoke();
             self.voice_grant = None;
+            if state == Terminated {
+                self.task.cancel();
+            } else if state == Paused {
+                self.task.pause();
+            }
         }
         let leaving_running = self.status.state == Running && state == Listening;
         self.overlay.invalidate_feedback(self.status.generation_id);
@@ -476,6 +483,25 @@ impl Owner {
 
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
+        match self.turn_outcome {
+            CommandOutcome::Completed | CommandOutcome::Planned => {
+                self.task.finish_completed(None);
+            }
+            CommandOutcome::Failed => {
+                let err = self
+                    .task
+                    .snapshot()
+                    .last_error
+                    .unwrap_or_else(|| "Task failed".into());
+                self.task.finish_failed(&err);
+            }
+            CommandOutcome::Cancelled | CommandOutcome::Stopped => {
+                self.task.cancel();
+            }
+            CommandOutcome::AppliedUnverified => {
+                self.task.finish_completed(None);
+            }
+        }
         let turn = self.turn.take();
         self.dry_run_steps.clear();
         self.active_step = None;

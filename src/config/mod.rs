@@ -395,6 +395,72 @@ fn looks_secret(value: &str) -> bool {
         })
 }
 
+/// Mask literal API keys, bearer tokens, private-key blocks, and credential assignments.
+pub fn redact_sensitive(text: &str) -> String {
+    let mut lines = Vec::new();
+    let mut in_private_key = false;
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("-----begin ") && lower.contains("private key-----") {
+            in_private_key = true;
+            lines.push("[REDACTED PRIVATE KEY]".to_owned());
+            continue;
+        }
+        if in_private_key {
+            if lower.contains("-----end ") && lower.contains("private key-----") {
+                in_private_key = false;
+            }
+            continue;
+        }
+        let mut out = line.to_owned();
+        if let Some((pos, sep)) = line.match_indices(['=', ':']).find_map(|(pos, sep)| {
+            let key = line[..pos]
+                .trim_end()
+                .trim_end_matches(['\'', '"'])
+                .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            matches!(
+                key.as_str(),
+                "gemini_api_key"
+                    | "deepseek_api_key"
+                    | "openai_api_key"
+                    | "anthropic_api_key"
+                    | "dashscope_api_key"
+                    | "password"
+                    | "passwd"
+                    | "passphrase"
+                    | "secret"
+                    | "api_key"
+                    | "apikey"
+                    | "token"
+                    | "access_token"
+                    | "auth_token"
+                    | "authorization"
+                    | "refresh_token"
+                    | "private_key"
+                    | "client_secret"
+            )
+            .then_some((pos, sep))
+        }) {
+            let value = line[pos + sep.len()..].trim();
+            if !value.is_empty() && value != "\"\"" && value != "''" {
+                out = format!("{}{} [REDACTED]", &line[..pos], sep);
+            }
+        }
+        if looks_secret(&out) {
+            out = out
+                .split_whitespace()
+                .map(|tok| if looks_secret(tok) { "[REDACTED]" } else { tok })
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        lines.push(out);
+    }
+    lines.join("\n")
+}
+
 fn reference(name: &str, env: bool) -> Result<(), ModelError> {
     if name.is_empty()
         || looks_secret(name)
