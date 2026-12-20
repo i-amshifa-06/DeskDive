@@ -66,12 +66,22 @@ impl Decider for CompositeDecider {
         })
     }
     fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-        let local = self.local.risk_escalation(ctx.clone(), input.clone());
+        self.risk_escalation_with_tier(ctx, input, AutonomyTier::Standard)
+    }
+    fn risk_escalation_with_tier(
+        &self,
+        ctx: Ctx,
+        input: RiskInput,
+        tier: AutonomyTier,
+    ) -> Decision<RiskEscalation> {
+        let local = self
+            .local
+            .risk_escalation_with_tier(ctx.clone(), input.clone(), tier);
         let remote = self.remote.clone();
         Box::pin(async move {
             match (local.await?, remote) {
                 (RiskEscalation::Allow, Some(remote)) => {
-                    match remote.risk_escalation(ctx, input).await {
+                    match remote.risk_escalation_with_tier(ctx, input, tier).await {
                         Err(e @ (ModelError::Cancelled | ModelError::DeadlineExceeded)) => Err(e),
                         Err(_) => Ok(RiskEscalation::Review),
                         Ok(verdict) => Ok(verdict),

@@ -1,6 +1,6 @@
 use tokio::time::Instant;
 
-use super::{Action, ControlError, Duration, Reason, Target, Update, Work, gate};
+use super::{Action, AutonomyTier, ControlError, Duration, Reason, Target, Update, Work, gate};
 use crate::control::ExecutionMode;
 use crate::models::{
     ModelError, RiskEscalation, RiskInput,
@@ -62,6 +62,7 @@ pub enum AdmissionDecision {
 pub(super) struct SafetyAdmission {
     pub review_id: u64,
     pub timeout: Duration,
+    pub autonomy_tier: AutonomyTier,
     pub repeated: bool,
     pub visual_context: bool,
 }
@@ -90,13 +91,22 @@ impl SafetyAdmission {
         if self.repeated {
             return Ok(AdmissionDecision::RepeatBlocked);
         }
-        let floor = if mode == ExecutionMode::StepConfirm {
-            true
-        } else if gate::single_backspace(update) {
-            !gate::editable(&work.capture(work.capture_request.clone()).await?)
+        if let Some(reason) = gate::protected_reason(update) {
+            return Ok(AdmissionDecision::Block(reason.into()));
+        }
+        let editable_focus = if mode != ExecutionMode::StepConfirm
+            && self.autonomy_tier == AutonomyTier::Standard
+            && gate::single_backspace(update)
+        {
+            gate::editable(&work.capture(work.capture_request.clone()).await?)
         } else {
-            gate::requires_review(update)
+            false
         };
+        let floor = mode == ExecutionMode::StepConfirm
+            || !matches!(
+                gate::classify_action(update, self.autonomy_tier, editable_focus),
+                gate::ActionRisk::Autonomous
+            );
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {
             // A coordinate proposal can need visual context. Never give the
@@ -124,7 +134,9 @@ impl SafetyAdmission {
                 frame,
             };
             match work
-                .decide(|decider, ctx| decider.risk_escalation(ctx, input))
+                .decide(|decider, ctx| {
+                    decider.risk_escalation_with_tier(ctx, input, self.autonomy_tier)
+                })
                 .await
             {
                 Ok(RiskEscalation::Allow) => return Ok(AdmissionDecision::Allow),

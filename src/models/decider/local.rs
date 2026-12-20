@@ -186,6 +186,27 @@ impl Decider for LocalDecider {
             .await
         })
     }
+    fn risk_escalation_with_tier(
+        &self,
+        ctx: Ctx,
+        input: RiskInput,
+        tier: crate::control::AutonomyTier,
+    ) -> Decision<RiskEscalation> {
+        if tier == crate::control::AutonomyTier::Standard {
+            return self.risk_escalation(ctx, input);
+        }
+        Box::pin(async move {
+            cancellable(&ctx, async {
+                ctx.check_budget()?;
+                Ok(if risky_autonomous(&input) {
+                    RiskEscalation::Review
+                } else {
+                    RiskEscalation::Allow
+                })
+            })
+            .await
+        })
+    }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
         Box::pin(async move { cancellable(&ctx, async { Ok(rank(&input)) }).await })
     }
@@ -284,17 +305,48 @@ fn sensitive(text: &str) -> bool {
         .any(|word| text.contains(word))
 }
 
+fn is_blank_frame(input: &RiskInput) -> bool {
+    input.frame.as_ref().is_some_and(|frame| {
+        let luma = FrameSignature::new(frame).luma;
+        luma.iter().all(|v| *v == luma[0])
+    })
+}
+
+fn target_out_of_bounds(target: &Target) -> bool {
+    match target {
+        Target::Query(q) => q.trim().is_empty(),
+        Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
+    }
+}
+
+fn risky_autonomous(input: &RiskInput) -> bool {
+    if crate::control::gate::local_autonomous_escalates(&input.update) {
+        return true;
+    }
+    match &input.update {
+        Update::SemanticAction { target, .. } => target.trim().is_empty() || is_blank_frame(input),
+        Update::Ready(Action::Click { target, .. }) => {
+            target_out_of_bounds(target) || is_blank_frame(input)
+        }
+        Update::Ready(Action::Drag { from, to }) => {
+            target_out_of_bounds(from) || target_out_of_bounds(to) || is_blank_frame(input)
+        }
+        Update::Block(block) => block.steps().iter().any(|step| match step {
+            ActionBlockStep::Click { target, .. } => {
+                target_out_of_bounds(target) || is_blank_frame(input)
+            }
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 fn risky(input: &RiskInput) -> bool {
     let target_risk = |target: &Target| match target {
-        Target::Query(q) => q.trim().is_empty() || sensitive(q),
-        Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
+        Target::Query(q) => target_out_of_bounds(target) || sensitive(q),
+        Target::Point(_) => target_out_of_bounds(target),
     };
-    let blank = || {
-        input.frame.as_ref().is_some_and(|frame| {
-            let luma = FrameSignature::new(frame).luma;
-            luma.iter().all(|v| *v == luma[0])
-        })
-    };
+    let blank = || is_blank_frame(input);
     match &input.update {
         Update::SemanticAction {
             intent,

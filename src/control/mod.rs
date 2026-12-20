@@ -12,7 +12,7 @@ use tokio::{
 pub mod block;
 mod canvas;
 pub mod claim;
-mod gate;
+pub(crate) mod gate;
 mod instant;
 mod motion;
 mod native;
@@ -22,6 +22,7 @@ mod work;
 
 pub use block::{ActionBlock, ActionBlockStep, BlockOutcome};
 pub use claim::{ClaimError, DesktopClaim};
+pub use gate::ActionRisk;
 pub use owner::{
     admission::AdmissionDecision,
     authority::{Authority, ExecutionEpoch, GrantId, GrantLease, GrantOwner, ProposalOrigin},
@@ -54,6 +55,17 @@ impl ExecutionMode {
     pub fn is_stricter_than(self, current: Self) -> bool {
         self > current
     }
+}
+
+/// Opt-in autonomy tier evaluated within `ExecutionMode::Standard`.
+/// Stricter execution modes (`StepConfirm`, `DryRun`, `Guide`) always take precedence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyTier {
+    #[default]
+    Standard,
+    #[serde(alias = "personal-autonomous")]
+    PersonalAutonomous,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,6 +404,7 @@ pub struct ControlStatus {
 pub struct ControlConfig {
     pub memory: crate::config::MemoryConfig,
     pub execution_mode: ExecutionMode,
+    pub autonomy_tier: AutonomyTier,
     pub pacing: ActionPacing,
     pub action_block_enabled: bool,
     pub motion_trail: bool,
@@ -432,6 +445,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
         Self {
             memory: Default::default(),
             execution_mode: settings.execution_mode,
+            autonomy_tier: settings.autonomy_tier,
             pacing: settings.pacing,
             action_block_enabled: settings.action_block_enabled,
             motion_trail: false,
@@ -443,7 +457,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             max_session_micro_usd: settings.max_session_micro_usd,
             deadband_px: 6.,
             double_escape_window: DOUBLE_ESCAPE_WINDOW,
-            review_timeout: Duration::from_secs(10),
+            review_timeout: Duration::from_secs(settings.review_timeout_secs.unwrap_or(10)),
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
             capture: CaptureRequest {
                 monitor_id: settings.monitor_id.clone(),

@@ -358,6 +358,395 @@ pub(super) fn requires_review(update: &Update) -> bool {
     }
 }
 
+/// Three-tier admission classification for desktop updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionRisk {
+    Autonomous,
+    ConfirmationRequired(&'static str),
+    AlwaysProtected(&'static str),
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn has_word(text: &str, words: &[&str]) -> bool {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() || matches!(c, '\u{3400}'..='\u{9fff}'))
+        .any(|word| words.contains(&word))
+}
+
+fn protected_text_reason(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &[
+            "verifiedandreputablepolicystate",
+            "smartappcontrol",
+            "smart app control",
+            "set-mppreference",
+            "disablerealtimemonitoring",
+            "disablebehaviormonitoring",
+            "disableioavprotection",
+            "sc stop windefend",
+            "sc config windefend",
+            "netsh advfirewall set",
+            "bcdedit /set testsigning",
+            "control\\ci\\policy",
+            "disable defender",
+            "disable windows defender",
+            "turn off defender",
+            "disable firewall",
+        ],
+    ) {
+        return Some("Blocked security-critical operation: disabling Windows protections");
+    }
+    if contains_any(
+        &lower,
+        &[
+            "gemini_api_key",
+            "deepseek_api_key",
+            "openai_api_key",
+            "anthropic_api_key",
+            "dashscope_api_key",
+            "deskdive credential",
+            ".config/deskdive/env",
+            "printenv",
+            "cmdkey",
+            "mimikatz",
+            "sekurlsa",
+            "id_rsa",
+            "id_ed25519",
+            "getenvironmentvariable",
+            "$env:gemini",
+        ],
+    ) {
+        return Some("Blocked security-critical operation: credential or API key access");
+    }
+    if contains_any(
+        &lower,
+        &[
+            "net user ",
+            "net localgroup administrators",
+            "add-localgroupmember",
+        ],
+    ) {
+        return Some("Blocked security-critical operation: account or privilege modification");
+    }
+    if contains_any(
+        &lower,
+        &[
+            "diskpart",
+            "wipefs",
+            "mkfs",
+            "bcdedit /delete",
+            "cipher /w",
+            "format c:",
+            "format d:",
+            "format e:",
+            "reg delete hklm",
+            "reg delete hkey_local_machine",
+            "rm -rf /",
+            "rd /s /q c:\\windows",
+            "rmdir /s /q c:\\windows",
+            "remove-item c:\\windows",
+            "del /s /q c:\\windows",
+            "takeown /f c:\\windows",
+        ],
+    ) {
+        return Some("Blocked security-critical operation: destructive system command");
+    }
+    None
+}
+
+fn confirmation_text_reason(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if shell(text) {
+        return Some("Deleting data or changing file permissions requires confirmation");
+    }
+    if contains_any(
+        &lower,
+        &[
+            "winget install",
+            "choco install",
+            "scoop install",
+            "msiexec",
+            "setup.exe",
+            "uninstall",
+        ],
+    ) {
+        return Some("Installing or uninstalling software requires confirmation");
+    }
+    if contains_any(
+        &lower,
+        &[
+            "ms-settings:",
+            "control.exe",
+            "sysdm.cpl",
+            "regedit",
+            "reg add",
+            "reg delete",
+            "set-executionpolicy",
+        ],
+    ) {
+        return Some("Changing Windows settings requires confirmation");
+    }
+    if has_word(&lower, &["runas", "sudo"]) || lower.contains("-verb runas") {
+        return Some("Running elevated commands requires confirmation");
+    }
+    if contains_any(
+        &lower,
+        &[
+            "git push",
+            "gh release",
+            "npm publish",
+            "twine upload",
+            "docker push",
+        ],
+    ) {
+        return Some("Uploading or publishing content requires confirmation");
+    }
+    None
+}
+
+fn confirmation_query_reason(label: &str) -> Option<&'static str> {
+    let lower = label.to_ascii_lowercase();
+    if has_word(
+        &lower,
+        &[
+            "delete",
+            "remove",
+            "erase",
+            "trash",
+            "discard",
+            "filedelete",
+            "eliminar",
+            "borrar",
+            "supprimer",
+            "effacer",
+            "löschen",
+            "excluir",
+            "apagar",
+            "удалить",
+        ],
+    ) || contains_any(
+        &lower,
+        &[
+            "empty recycle",
+            "删除",
+            "刪除",
+            "移除",
+            "清空",
+            "削除",
+            "삭제",
+        ],
+    ) {
+        return Some("Deleting user data requires confirmation");
+    }
+    if has_word(&lower, &["install", "uninstall"])
+        || contains_any(&lower, &["setup.exe", "msiexec"])
+    {
+        return Some("Installing or uninstalling software requires confirmation");
+    }
+    if contains_any(
+        &lower,
+        &[
+            "windows settings",
+            "system settings",
+            "ms-settings:",
+            "control panel",
+            "run as administrator",
+            "registry editor",
+        ],
+    ) {
+        return Some("Changing Windows settings or elevation requires confirmation");
+    }
+    if has_word(
+        &lower,
+        &[
+            "send",
+            "email",
+            "reply",
+            "post",
+            "publish",
+            "upload",
+            "submit",
+            "tweet",
+            "externalsend",
+            "enviar",
+            "envoyer",
+            "senden",
+            "отправить",
+        ],
+    ) || contains_any(&lower, &["发送", "發送", "提交", "送信", "전송"])
+    {
+        return Some("Sending messages or publishing content requires confirmation");
+    }
+    if has_word(
+        &lower,
+        &[
+            "pay",
+            "payment",
+            "buy",
+            "purchase",
+            "checkout",
+            "transfer",
+            "order",
+            "subscribe",
+            "donate",
+            "pagar",
+            "comprar",
+            "payer",
+            "acheter",
+            "bezahlen",
+            "kaufen",
+            "оплатить",
+        ],
+    ) || contains_any(
+        &lower,
+        &[
+            "支付", "付款", "转账", "轉帳", "购买", "購買", "支払", "購入", "결제",
+        ],
+    ) {
+        return Some("Financial actions require confirmation");
+    }
+    if has_word(
+        &lower,
+        &[
+            "grant",
+            "revoke",
+            "allow",
+            "approve",
+            "authorize",
+            "permissions",
+            "permission",
+        ],
+    ) || contains_any(&lower, &["授权", "授權", "确认", "確認"])
+    {
+        return Some("Permission or security approvals require confirmation");
+    }
+    None
+}
+
+fn autonomous_confirmation_reason(update: &Update) -> Option<&'static str> {
+    match update {
+        Update::Ready(Action::Key { chord }) => {
+            let chord = chord.join("+").to_ascii_lowercase();
+            chord
+                .split(['+', ' '])
+                .any(|key| matches!(key, "delete" | "del"))
+                .then_some("Deleting user data requires confirmation")
+        }
+        Update::Ready(Action::Text(text)) => confirmation_text_reason(text),
+        Update::Ready(
+            Action::Click {
+                target: Target::Query(label),
+                ..
+            }
+            | Action::Drag {
+                to: Target::Query(label),
+                ..
+            },
+        ) => confirmation_query_reason(label),
+        Update::SemanticAction {
+            intent,
+            target,
+            expected_effect,
+        } => {
+            if matches!(
+                intent.to_ascii_lowercase().as_str(),
+                "launch_app" | "open_url" | "focus_window"
+            ) {
+                let target_lower = target.to_ascii_lowercase();
+                if contains_any(
+                    &target_lower,
+                    &[
+                        "ms-settings:",
+                        "control.exe",
+                        "regedit",
+                        "settings",
+                        "control panel",
+                    ],
+                ) {
+                    return Some("Changing Windows settings requires confirmation");
+                }
+                if contains_any(&target_lower, &["msiexec", "setup.exe", "installer"]) {
+                    return Some("Installing software requires confirmation");
+                }
+                if has_word(&target_lower, &["runas", "administrator", "sudo"]) {
+                    return Some("Running elevated applications requires confirmation");
+                }
+                return confirmation_text_reason(expected_effect);
+            }
+            [intent.as_str(), target.as_str(), expected_effect.as_str()]
+                .into_iter()
+                .find_map(|part| {
+                    confirmation_text_reason(part).or_else(|| confirmation_query_reason(part))
+                })
+        }
+        Update::Block(block) => block
+            .steps()
+            .iter()
+            .find_map(|step| autonomous_confirmation_reason(&Update::Ready(step.clone().into()))),
+        _ => None,
+    }
+}
+
+pub(crate) fn protected_reason(update: &Update) -> Option<&'static str> {
+    match update {
+        Update::Ready(Action::Text(text)) => protected_text_reason(text),
+        Update::Ready(
+            Action::Click {
+                target: Target::Query(label),
+                ..
+            }
+            | Action::Drag {
+                to: Target::Query(label),
+                ..
+            },
+        ) => protected_text_reason(label),
+        Update::SemanticAction {
+            intent,
+            target,
+            expected_effect,
+        } => [intent.as_str(), target.as_str(), expected_effect.as_str()]
+            .into_iter()
+            .find_map(protected_text_reason),
+        Update::Block(block) => block
+            .steps()
+            .iter()
+            .find_map(|step| protected_reason(&Update::Ready(step.clone().into()))),
+        _ => None,
+    }
+}
+
+pub fn classify_action(update: &Update, tier: AutonomyTier, editable_focus: bool) -> ActionRisk {
+    if let Some(reason) = protected_reason(update) {
+        return ActionRisk::AlwaysProtected(reason);
+    }
+    let review = match tier {
+        AutonomyTier::Standard => {
+            if single_backspace(update) {
+                (!editable_focus).then_some("Backspace outside an editable control")
+            } else {
+                requires_review(update).then_some("Requires standard desktop confirmation")
+            }
+        }
+        AutonomyTier::PersonalAutonomous => autonomous_confirmation_reason(update),
+    };
+    match review {
+        Some(reason) => ActionRisk::ConfirmationRequired(reason),
+        None => ActionRisk::Autonomous,
+    }
+}
+
+pub fn local_autonomous_escalates(update: &Update) -> bool {
+    !matches!(
+        classify_action(update, AutonomyTier::PersonalAutonomous, true),
+        ActionRisk::Autonomous
+    )
+}
+
 pub(super) fn summary(update: &Update) -> String {
     let detail = match update {
         Update::Block(block) => format!("Run {} steps", block.steps().len()),
@@ -635,6 +1024,92 @@ mod tests {
             }
             assert!(!guard.blocks(&different));
             assert!(!guard.blocks(&original));
+        }
+    }
+
+    #[test]
+    fn autonomy_classifier_separates_routine_confirm_and_protected_actions() {
+        let enter = Update::Ready(Action::Key {
+            chord: vec!["Enter".into()],
+        });
+        assert!(matches!(
+            classify_action(&enter, AutonomyTier::Standard, false),
+            ActionRisk::ConfirmationRequired(_)
+        ));
+        assert_eq!(
+            classify_action(&enter, AutonomyTier::PersonalAutonomous, false),
+            ActionRisk::Autonomous
+        );
+
+        let search = Update::Ready(Action::Text("Python tutorials\n".into()));
+        assert_eq!(
+            classify_action(&search, AutonomyTier::PersonalAutonomous, false),
+            ActionRisk::Autonomous
+        );
+
+        let launch_chrome = Update::SemanticAction {
+            intent: "launch_app".into(),
+            target: "chrome".into(),
+            expected_effect: "Open Chrome".into(),
+        };
+        assert_eq!(
+            classify_action(&launch_chrome, AutonomyTier::PersonalAutonomous, false),
+            ActionRisk::Autonomous
+        );
+
+        for confirm in [
+            Update::Ready(Action::Key {
+                chord: vec!["Delete".into()],
+            }),
+            Update::Ready(Action::Text("winget install Python.Python.3.12".into())),
+            Update::SemanticAction {
+                intent: "open_url".into(),
+                target: "ms-settings:windowsupdate".into(),
+                expected_effect: "Open Windows Settings".into(),
+            },
+            Update::Ready(Action::Click {
+                target: Target::Query("Send email".into()),
+                button: MouseButton::Left,
+                count: 1,
+            }),
+            Update::Ready(Action::Click {
+                target: Target::Query("Buy now".into()),
+                button: MouseButton::Left,
+                count: 1,
+            }),
+            Update::Ready(Action::Text("git push origin main".into())),
+        ] {
+            assert!(
+                matches!(
+                    classify_action(&confirm, AutonomyTier::PersonalAutonomous, false),
+                    ActionRisk::ConfirmationRequired(_)
+                ),
+                "expected ConfirmationRequired for {confirm:?}"
+            );
+        }
+
+        for protected in [
+            Update::Ready(Action::Text(
+                "reg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Policy /v VerifiedAndReputablePolicyState /d 0".into(),
+            )),
+            Update::Ready(Action::Text("echo $env:GEMINI_API_KEY".into())),
+            Update::Ready(Action::Text("diskpart".into())),
+            Update::Ready(Action::Text("Set-MpPreference -DisableRealtimeMonitoring $true".into())),
+        ] {
+            assert!(
+                matches!(
+                    classify_action(&protected, AutonomyTier::PersonalAutonomous, false),
+                    ActionRisk::AlwaysProtected(_)
+                ),
+                "expected AlwaysProtected for {protected:?}"
+            );
+            assert!(
+                matches!(
+                    classify_action(&protected, AutonomyTier::Standard, false),
+                    ActionRisk::AlwaysProtected(_)
+                ),
+                "expected AlwaysProtected in Standard too for {protected:?}"
+            );
         }
     }
 }
