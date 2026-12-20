@@ -59,7 +59,6 @@ pub enum AdmissionDecision {
 
 pub(super) struct SafetyAdmission {
     pub review_id: u64,
-    pub timeout: Duration,
     pub autonomy_tier: AutonomyTier,
     pub repeated: bool,
     pub visual_context: bool,

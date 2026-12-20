@@ -576,15 +576,15 @@ impl Owner {
                 } else {
                     None
                 };
-                let _ = store.record_task_outcome(
+                let _ = store.record_task_outcome(crate::config::task_store::TaskOutcomeRecord {
                     task_id,
-                    snap.goal.as_deref().unwrap_or("desktop command"),
-                    snap.phase,
-                    snap.completed_checkpoints,
-                    snap.total_steps,
+                    goal: snap.goal.unwrap_or_else(|| "desktop command".into()),
+                    phase: snap.phase,
+                    completed_checkpoints: snap.completed_checkpoints,
+                    total_steps: snap.total_steps,
                     failed_step,
-                    snap.last_response,
-                );
+                    summary: snap.last_response,
+                });
             }
         }
         let turn = self.turn.take();

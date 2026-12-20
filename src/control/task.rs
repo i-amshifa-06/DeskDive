@@ -352,6 +352,32 @@ impl TaskTracker {
         self.last_response = None;
     }
 
+    pub fn recovery_context(&self) -> Option<String> {
+        let goal = self.goal.as_deref()?;
+        if !matches!(self.phase, TaskPhase::Recovering | TaskPhase::Paused) {
+            return None;
+        }
+        let completed: Vec<&str> = self
+            .steps
+            .iter()
+            .filter(|s| s.state == TaskStepState::Completed)
+            .map(|s| s.description.as_str())
+            .collect();
+        let next = self
+            .current_step
+            .and_then(|i| self.steps.get(i))
+            .map(|s| s.description.as_str())
+            .unwrap_or("continue remaining steps");
+        Some(if completed.is_empty() {
+            format!("Resume goal \"{goal}\" at: {next}")
+        } else {
+            format!(
+                "Resume goal \"{goal}\" skipping completed [{}]; next: {next}",
+                completed.join(" -> ")
+            )
+        })
+    }
+
     pub fn last_response(&self) -> Option<&str> {
         self.last_response.as_deref()
     }

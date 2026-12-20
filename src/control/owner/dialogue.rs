@@ -562,7 +562,7 @@ fn parse_voice_control(config: &ControlConfig, text: &str) -> Option<VoiceContro
         .replace('\u{2019}', "'")
         .trim()
         .trim_end_matches(['.', '!', '?', '。', '！', '？', ',', ';'])
-        .to_ascii_lowercase()
+        .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -592,10 +592,18 @@ fn parse_voice_control(config: &ControlConfig, text: &str) -> Option<VoiceContro
         }
     }
     match normalized.as_str() {
-        "stop" | "stop immediately" | "emergency stop" | "stop now" | "halt"
-        | "stop everything" | "stop all" | "停止" | "停" => {
-            Some(VoiceControlIntent::EmergencyStop)
-        }
+        "stop"
+        | "stop immediately"
+        | "emergency stop"
+        | "stop now"
+        | "halt"
+        | "stop everything"
+        | "stop all"
+        | "停止"
+        | "停"
+        | "стоп"
+        | "остановись"
+        | "экстренная остановка" => Some(VoiceControlIntent::EmergencyStop),
         "cancel"
         | "cancel task"
         | "cancel the task"
@@ -606,7 +614,10 @@ fn parse_voice_control(config: &ControlConfig, text: &str) -> Option<VoiceContro
         | "abort"
         | "abort task"
         | "abort the task"
-        | "取消" => Some(VoiceControlIntent::Cancel),
+        | "取消"
+        | "отмена"
+        | "отмени"
+        | "отменить" => Some(VoiceControlIntent::Cancel),
         "pause"
         | "pause task"
         | "pause the task"
@@ -1035,6 +1046,7 @@ impl Owner {
         let spoken = text.to_owned();
         let events = self.events.clone();
         self.tts_task = Some(tokio::spawn(async move {
+            tts.stop().await;
             if let Err(reason) = tts.speak(spoken, voice, speed).await {
                 tracing::debug!(%reason, "Local TTS playback skipped; keeping text output");
                 let _ = events;

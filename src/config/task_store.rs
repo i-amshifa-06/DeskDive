@@ -46,6 +46,17 @@ pub struct TaskMemoryState {
     pub recoverable_checkpoint: Option<TaskCheckpoint>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskOutcomeRecord {
+    pub task_id: String,
+    pub goal: String,
+    pub phase: TaskPhase,
+    pub completed_checkpoints: usize,
+    pub total_steps: usize,
+    pub failed_step: Option<usize>,
+    pub summary: Option<String>,
+}
+
 pub struct TaskStore {
     path: PathBuf,
 }
@@ -163,35 +174,67 @@ impl TaskStore {
         self.save(&state)
     }
 
-    pub fn record_task_outcome(
-        &self,
-        task_id: String,
-        goal: &str,
-        phase: TaskPhase,
-        completed_checkpoints: usize,
-        total_steps: usize,
-        failed_step: Option<usize>,
-        summary: Option<String>,
-    ) -> io::Result<()> {
+    pub fn record_task_outcome(&self, outcome: TaskOutcomeRecord) -> io::Result<()> {
         let mut state = self.load()?;
         state.recent_tasks.push(TaskHistoryItem {
-            task_id,
-            goal: redact_sensitive(goal),
-            phase,
-            completed_checkpoints,
-            total_steps,
-            failed_step,
-            summary: summary.as_deref().map(redact_sensitive),
+            task_id: outcome.task_id,
+            goal: redact_sensitive(&outcome.goal),
+            phase: outcome.phase,
+            completed_checkpoints: outcome.completed_checkpoints,
+            total_steps: outcome.total_steps,
+            failed_step: outcome.failed_step,
+            summary: outcome.summary.as_deref().map(redact_sensitive),
             updated_ms: now_ms(),
         });
         if state.recent_tasks.len() > MAX_RECENT_TASKS {
             let drain = state.recent_tasks.len() - MAX_RECENT_TASKS;
             state.recent_tasks.drain(..drain);
         }
-        if matches!(phase, TaskPhase::Completed | TaskPhase::Cancelled) {
+        if matches!(outcome.phase, TaskPhase::Completed | TaskPhase::Cancelled) {
             state.recoverable_checkpoint = None;
         }
         self.save(&state)
+    }
+
+    pub fn context_summary(&self) -> io::Result<Option<String>> {
+        let state = self.load()?;
+        let mut parts = Vec::new();
+        if let Some(project) = state.project_context.as_deref()
+            && !project.trim().is_empty()
+        {
+            parts.push(format!("project={}", redact_sensitive(project)));
+        }
+        if !state.preferences.is_empty() {
+            let prefs = state
+                .preferences
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("preferences=[{}]", redact_sensitive(&prefs)));
+        }
+        if !state.app_paths.is_empty() {
+            let apps = state
+                .app_paths
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("apps=[{}]", redact_sensitive(&apps)));
+        }
+        if let Some(cp) = state
+            .recoverable_checkpoint
+            .as_ref()
+            .filter(|c| c.recoverable)
+        {
+            parts.push(format!(
+                "checkpoint=\"{}\" ({}/{})",
+                redact_sensitive(&cp.plan.goal),
+                cp.completed_checkpoints,
+                cp.plan.steps.len()
+            ));
+        }
+        Ok((!parts.is_empty()).then(|| parts.join("; ")))
     }
 
     pub fn recoverable_checkpoint(&self) -> io::Result<Option<TaskCheckpoint>> {
@@ -279,16 +322,20 @@ mod tests {
         assert_eq!(cp.failed_step, Some(1));
 
         store
-            .record_task_outcome(
-                "task-1".into(),
-                "Create calculator project",
-                TaskPhase::Completed,
-                2,
-                2,
-                None,
-                Some("Done".into()),
-            )
+            .record_task_outcome(TaskOutcomeRecord {
+                task_id: "task-1".into(),
+                goal: "Create calculator project".into(),
+                phase: TaskPhase::Completed,
+                completed_checkpoints: 2,
+                total_steps: 2,
+                failed_step: None,
+                summary: Some("Done".into()),
+            })
             .unwrap();
+        let ctx = store.context_summary().unwrap().unwrap();
+        assert!(ctx.contains("browser=chrome"));
+        assert!(ctx.contains("vscode:"));
+        assert!(ctx.contains("D:\\Projects\\calc"));
         assert!(store.recoverable_checkpoint().unwrap().is_none());
         assert_eq!(store.list_tasks().unwrap().len(), 1);
 
