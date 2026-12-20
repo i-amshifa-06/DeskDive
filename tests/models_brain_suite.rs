@@ -4824,6 +4824,10 @@ async fn gemini_http_preserves_signed_calls_and_sends_only_the_current_frame() {
         );
         assert!(first.head.contains("x-goog-api-key: deskdive"));
         let body = first.json();
+        let sys_text = body["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .expect("Gemini HTTP requests must include systemInstruction coordinate guidance");
+        assert!(sys_text.contains("[0.0, 1.0]") && sys_text.contains("0.5"));
         let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "action_block"));
         assert!(!body["tools"].to_string().contains("additionalProperties"));

@@ -1,0 +1,72 @@
+name: Windows Coordinate Fix CI
+
+"on":
+  push:
+    branches:
+      - fix/gemini-normalized-coordinates
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build-and-test:
+    name: Windows MSVC (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check Windows target compilation
+        run: cargo check --locked --target x86_64-pc-windows-msvc
+
+      - name: Run coordinate, Gemini HTTP, and Win32 plan tests
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc --lib models::brain::tools::tests
+          cargo test --locked --target x86_64-pc-windows-msvc --lib desktop::geometry::tests
+          cargo test --locked --target x86_64-pc-windows-msvc --lib desktop::win32_plan::tests
+          cargo test --locked --target x86_64-pc-windows-msvc --lib control::gate::tests
+          cargo test --locked --target x86_64-pc-windows-msvc --test models_brain_suite gemini_http_preserves_signed_calls_and_sends_only_the_current_frame
+          cargo test --locked --target x86_64-pc-windows-msvc --test native_win32_suite
+
+      - name: Build Windows release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package Windows build artifact and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/deskdive.exe" "dist/deskdive.exe"
+          Compress-Archive -Path "dist/deskdive.exe", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD_PARTY_LICENSES" -DestinationPath "deskdive-x86_64-pc-windows-msvc.zip" -Force
+          $zipHash = (Get-FileHash -Algorithm SHA256 "deskdive-x86_64-pc-windows-msvc.zip").Hash.ToLower()
+          $exeHash = (Get-FileHash -Algorithm SHA256 "dist/deskdive.exe").Hash.ToLower()
+          @(
+            "$zipHash  deskdive-x86_64-pc-windows-msvc.zip"
+            "$exeHash  deskdive.exe"
+          ) | Set-Content -Path "SHA256SUMS" -Encoding Ascii
+
+      - name: Upload unsigned Windows build artifact (for signing/review)
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskdive-x86_64-pc-windows-msvc-unsigned
+          path: |
+            deskdive-x86_64-pc-windows-msvc.zip
+            SHA256SUMS

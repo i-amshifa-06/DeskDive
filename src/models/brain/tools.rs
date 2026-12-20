@@ -33,11 +33,22 @@ impl FinishOnSuccess {
 }
 
 pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
-    let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
+    let coord_x = json!({
+        "type":"number",
+        "minimum":0,
+        "maximum":1,
+        "description":"Normalized horizontal fraction in [0.0, 1.0] (0.0 = left edge, 0.5 = horizontal center, 1.0 = right edge). Never pass pixel values or [0,1000] integers."
+    });
+    let coord_y = json!({
+        "type":"number",
+        "minimum":0,
+        "maximum":1,
+        "description":"Normalized vertical fraction in [0.0, 1.0] (0.0 = top edge, 0.5 = vertical center, 1.0 = bottom edge). Never pass pixel values or [0,1000] integers."
+    });
     let point = json!({
         "type":"object",
-        "description":"Fraction of the screen from top left (0,0) to bottom right (1,1). Use [0,1] on each axis, never pixels or [0,1000].",
-        "properties":{"x":coordinate,"y":coordinate},"required":["x","y"]
+        "description":"Normalized screen coordinates in [0.0, 1.0] from top-left (0.0, 0.0) to bottom-right (1.0, 1.0). Examples: center {\"x\":0.5,\"y\":0.5}, upper-left quarter {\"x\":0.25,\"y\":0.25}. Never use pixels or [0,1000].",
+        "properties":{"x":coord_x,"y":coord_y},"required":["x","y"]
     });
     let string = json!({"type":"string"});
     let guidance = match motor {
@@ -45,10 +56,10 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             r#"Provide an object with a short query naming only the visible control label (2-4 words, e.g. Issues tab, without surrounding landmarks). A grounding model locates the target. Use query only, never coordinates."#
         }
         super::MotorMode::Direct => {
-            r#"Use {"point":{"x":0.75,"y":0.2}} with normalized screen coordinates for a clearly visible target. Text grounding is unavailable."#
+            r#"Use {"point":{"x":0.5,"y":0.5}} (screen center) or {"point":{"x":0.25,"y":0.25}} (upper-left quarter) with normalized fractions in [0.0, 1.0]. Never use pixels or [0,1000]. Text grounding is unavailable."#
         }
         super::MotorMode::Unspecified => {
-            r#"Choose exactly one. Prefer {"point":{"x":0.75,"y":0.2}} for visible controls. Use {"query":"button label"} only with a grounding model."#
+            r#"Choose exactly one. Prefer {"point":{"x":0.5,"y":0.5}} with normalized [0.0, 1.0] coordinates for visible controls. Use {"query":"button label"} only with a grounding model."#
         }
     };
     let target = if motor == super::MotorMode::Direct {
@@ -93,13 +104,13 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     vec![
         function(
             "move",
-            "Hover the pointer without clicking. Do not call move before click, drag, or scroll.",
+            r#"Hover the pointer without clicking using normalized [0.0, 1.0] coordinates, e.g. {"target":{"point":{"x":0.5,"y":0.5}}} for center or {"target":{"point":{"x":0.25,"y":0.25}}} for upper-left quarter. Never use pixels or [0,1000]. Do not call move before click, drag, or scroll."#,
             json!({"target":target}),
             &["target"],
         ),
         function(
             "click",
-            "Move the pointer to a target and click it (defaults to one left click; no separate move call needed). After clicking, inspect the updated screenshot: if the requested change is now visible (even if verification reports uncertain), finish by replying briefly with no tool calls instead of clicking again.",
+            r#"Move the pointer to a target using normalized [0.0, 1.0] coordinates (e.g. {"target":{"point":{"x":0.5,"y":0.5}}} for center, {"target":{"point":{"x":0.25,"y":0.25}}} for upper-left quarter; never pixels or [0,1000]) and click it (defaults to one left click; no separate move call needed). After clicking, inspect the updated screenshot: if the requested change is now visible (even if verification reports uncertain), finish by replying briefly with no tool calls instead of clicking again."#,
             json!({"target":target,
             "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
             &["target"],
@@ -1037,5 +1048,65 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn direct_coordinate_schema_and_validation_enforce_unit_fractions() {
+        let tools = declarations(super::super::MotorMode::Direct);
+        for name in ["click", "move"] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let desc = tool["description"].as_str().unwrap();
+            assert!(desc.contains("[0.0, 1.0]"), "{name}: {desc}");
+            assert!(desc.contains("0.5"), "{name}: {desc}");
+            assert!(desc.contains("0.25"), "{name}: {desc}");
+            let point_props =
+                &tool["parameters"]["properties"]["target"]["properties"]["point"]["properties"];
+            assert!(
+                point_props["x"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[0.0, 1.0]")
+            );
+            assert!(
+                point_props["y"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[0.0, 1.0]")
+            );
+        }
+
+        for (x, y) in [(0.5, 0.5), (0.25, 0.25)] {
+            let parsed = match checked(
+                super::super::MotorMode::Direct,
+                "click",
+                json!({"target":{"point":{"x":x,"y":y}}}),
+                true,
+            ) {
+                Ok((parsed, _)) => parsed,
+                Err(failure) => panic!("click ({x}, {y}) failed: {}", failure.error),
+            };
+            assert_eq!(
+                parsed,
+                Update::Ready(Action::Click {
+                    target: Target::Point(NormPoint { x, y }),
+                    button: MouseButton::Left,
+                    count: 1,
+                })
+            );
+        }
+
+        for bad in [
+            json!({"target":{"point":{"x":0.25,"y":972}}}),
+            json!({"target":{"point":{"x":960,"y":540}}}),
+            json!({"target":{"point":{"x":-0.01,"y":0.5}}}),
+            json!({"target":{"point":{"x":0.5,"y":1.01}}}),
+        ] {
+            let err = checked(super::super::MotorMode::Direct, "click", bad, true)
+                .map(|_| ())
+                .unwrap_err()
+                .error
+                .to_string();
+            assert!(err.contains("must be in [0,1]"), "{err}");
+        }
     }
 }
