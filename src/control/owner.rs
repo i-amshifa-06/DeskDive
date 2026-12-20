@@ -1260,6 +1260,10 @@ impl Owner {
             self.execute(update, reply, None);
             return;
         }
+        if let Some(reason) = gate::protected_reason(&update) {
+            self.respond(reply, Ok(ResultMsg::Failed(reason.into())));
+            return;
+        }
         let update = if let Update::Block(block) = update {
             let block_obs = envelope
                 .observation_id
@@ -1322,6 +1326,8 @@ impl Owner {
         self.active_command = reply.active_tool();
         let admission = admission::SafetyAdmission {
             review_id: self.status.next_seq - 1,
+            timeout: self.config.review_timeout,
+            autonomy_tier: self.config.autonomy_tier,
             repeated: reply.tool.is_some()
                 && gate::acts_on_desktop(&update)
                 && self.repeats.blocks(&update),

@@ -1,7 +1,7 @@
 //! Versioned provider settings. Runtime v0.3 routing remains in `models`.
 
 use crate::{
-    control::{ActionPacing, ControlConfig, ControlValidation, ExecutionMode},
+    control::{ActionPacing, AutonomyTier, ControlConfig, ControlValidation, ExecutionMode},
     desktop::Rect,
     models::{ModelError, ProfileConfig, RoutingConfig},
 };
@@ -193,6 +193,7 @@ impl Default for RoleRoutes {
 #[serde(default, deny_unknown_fields)]
 pub struct ControlSettings {
     pub execution_mode: ExecutionMode,
+    pub autonomy_tier: AutonomyTier,
     pub pacing: ActionPacing,
     pub wake_enabled: bool,
     pub wake_words: Vec<String>,
@@ -201,6 +202,7 @@ pub struct ControlSettings {
     pub min_speech_ms: u64,
     pub max_session_micro_usd: Option<u64>,
     pub model_timeout_secs: Option<u64>,
+    pub review_timeout_secs: Option<u64>,
     pub monitor_id: Option<String>,
     pub verify_roi: Option<Rect>,
     pub action_block_enabled: bool,
@@ -213,6 +215,7 @@ impl Default for ControlSettings {
     fn default() -> Self {
         Self {
             execution_mode: ExecutionMode::default(),
+            autonomy_tier: AutonomyTier::default(),
             pacing: ActionPacing::default(),
             wake_enabled: false,
             wake_words: Vec::new(),
@@ -221,6 +224,7 @@ impl Default for ControlSettings {
             min_speech_ms: 100,
             max_session_micro_usd: None,
             model_timeout_secs: None,
+            review_timeout_secs: None,
             monitor_id: None,
             verify_roi: None,
             action_block_enabled: false,
@@ -709,6 +713,7 @@ impl AppConfig {
                 .any(|word| word.trim().is_empty())
             || self.control.early_asr_ms > self.control.min_silence_ms
             || self.control.min_speech_ms == 0
+            || self.control.review_timeout_secs == Some(0)
         {
             return Err(invalid("Invalid wake words or speech timing"));
         }

@@ -12,7 +12,7 @@ use super::{
     motor::{cancellable, telemetry, vision},
     wire::{decisions, systemone},
 };
-use crate::control::Update;
+use crate::control::{AutonomyTier, Update};
 use serde_json::{Value, json};
 
 pub mod composite;
@@ -47,6 +47,15 @@ pub trait Decider: Send + Sync {
         input: RiskInput,
         _editable: Option<bool>,
     ) -> Decision<RiskEscalation> {
+        self.risk_escalation(ctx, input)
+    }
+    fn risk_escalation_with_tier(
+        &self,
+        ctx: Ctx,
+        input: RiskInput,
+        tier: AutonomyTier,
+    ) -> Decision<RiskEscalation> {
+        let _ = tier;
         self.risk_escalation(ctx, input)
     }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict>;
