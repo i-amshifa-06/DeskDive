@@ -679,14 +679,13 @@ async fn voice_acceptance_phrasings_pause_checkpoint_and_retry_exhaustion_work()
     vh.send_speech(SpeechEvent::Final("Resume.".into()));
     let mut saw_resume_note = false;
     for _ in 0..30 {
-        if handle.status().await.unwrap().state != SessionState::Paused {
-            if let Ok(Ok(SessionEvent::Text(t))) =
+        if handle.status().await.unwrap().state != SessionState::Paused
+            && let Ok(Ok(SessionEvent::Text(t))) =
                 timeout(Duration::from_millis(50), events.recv()).await
-                && t.contains("Resumed.")
-            {
-                saw_resume_note = true;
-                break;
-            }
+            && t.contains("Resumed.")
+        {
+            saw_resume_note = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -747,11 +746,7 @@ async fn voice_acceptance_phrasings_pause_checkpoint_and_retry_exhaustion_work()
         tracker.record_failure("Stale observation", true),
         RetryDisposition::Exhausted
     );
-    assert!(
-        deskdive::control::task::TaskSnapshot::from(tracker.snapshot())
-            .last_error
-            .is_some()
-    );
+    assert!(tracker.snapshot().last_error.is_some());
 }
 
 #[tokio::test]
@@ -812,7 +807,7 @@ async fn acceptance_scenarios_1_through_10_and_safety_gates_pass() {
         vh.send_speech(SpeechEvent::Final(prompt.into()));
         vh.send_speech(SpeechEvent::SpeechEnded);
         for _ in 0..50 {
-            if vh.brain_txs.lock().unwrap().len() >= turn_idx + 1 {
+            if vh.brain_txs.lock().unwrap().len() > turn_idx {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -864,16 +859,16 @@ async fn acceptance_scenarios_1_through_10_and_safety_gates_pass() {
         }
     }
 
-    // TEST 1: "Hey DeskDive, open Notepad."
+    // TEST 1: "Hey DeskDive, open Notepad." (verified cross-platform via SemanticAction without OS-spawning)
     run_voice_task(
         &vh,
         &handle,
         0,
         "Hey DeskDive, open Notepad.",
         vec![Update::SemanticAction {
-            intent: "open_app".into(),
-            target: "notepad.exe".into(),
-            expected_effect: "Launch Notepad".into(),
+            intent: "focus_window".into(),
+            target: "Editor".into(),
+            expected_effect: "Focus Editor".into(),
         }],
         "Opened Notepad.",
     )
@@ -1064,4 +1059,181 @@ async fn acceptance_scenarios_1_through_10_and_safety_gates_pass() {
             .iter()
             .any(|e| e.risk.as_deref() == Some("always_protected"))
     );
+}
+
+#[tokio::test]
+async fn task_store_learning_cli_dispatch_and_recovery_context_work() {
+    use deskdive::cli::{TaskCommand, dispatch_task};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(TaskStore::new(dir.path()).unwrap());
+    let tts = Arc::new(MockTts::default());
+    let vh = VoiceHarness::new();
+
+    let handle = ControlHandle::start_with_runtime(
+        ControlConfig {
+            autonomy_tier: AutonomyTier::PersonalAutonomous,
+            tts: TtsSettings {
+                enabled: true,
+                voice: Some("Microsoft David Desktop".into()),
+                speed: 1.0,
+            },
+            ..config()
+        },
+        vh.inner.clone(),
+        vh.inner.clone(),
+        Some(vh.clone()),
+        ModelBundle {
+            decider: Arc::new(LocalDecider::default()),
+            speech: vh.clone(),
+            brain: vh.clone(),
+            motor: vh.inner.clone(),
+            verify: vh.inner.clone(),
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                ..Default::default()
+            },
+        },
+        ControlRuntime {
+            tts: Some(tts.clone()),
+            task_store: Some(store.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Verified SemanticAction app focus/launch automatically learns its target into TaskStore,
+    // and TTS speaks the completion response cleanly.
+    vh.send_speech(SpeechEvent::SpeechStarted);
+    vh.send_speech(SpeechEvent::Final("Hey DeskDive, open Editor.".into()));
+    vh.send_speech(SpeechEvent::SpeechEnded);
+    for _ in 0..40 {
+        if !vh.brain_txs.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let brain_tx = vh.brain_txs.lock().unwrap()[0].clone();
+    let status = handle.status().await.unwrap();
+    let mut env = envelope(&status);
+    env.command_id = "learn-focus-app".into();
+    brain_tx
+        .unbounded_send(BrainEvent::Update {
+            envelope: env,
+            update: Update::SemanticAction {
+                intent: "focus_window".into(),
+                target: "Editor".into(),
+                expected_effect: "Focus Editor".into(),
+            },
+        })
+        .unwrap();
+    for _ in 0..60 {
+        if vh
+            .brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i, BrainInput::ToolResult { .. }))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    brain_tx
+        .unbounded_send(BrainEvent::TextDelta("Focused Editor cleanly.".into()))
+        .unwrap();
+    brain_tx.unbounded_send(BrainEvent::Finished).unwrap();
+    for _ in 0..40 {
+        if !tts.spoken.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(tts.stops.load(Ordering::Relaxed) >= 1);
+    let loaded = store.load().unwrap();
+    assert_eq!(
+        loaded.app_paths.get("editor").map(String::as_str),
+        Some("Editor")
+    );
+
+    // CLI dispatch_task manages preferences/project/history and rejects secrets.
+    assert!(
+        dispatch_task(
+            &store,
+            TaskCommand::Prefer {
+                key: "api_key".into(),
+                value: "AIzaSecretTokenValue123".into(),
+            },
+        )
+        .is_err()
+    );
+    dispatch_task(
+        &store,
+        TaskCommand::Prefer {
+            key: "editor".into(),
+            value: "vscode".into(),
+        },
+    )
+    .unwrap();
+    dispatch_task(
+        &store,
+        TaskCommand::Project {
+            context: "D:\\Projects\\calc".into(),
+        },
+    )
+    .unwrap();
+    let shown = dispatch_task(&store, TaskCommand::Show).unwrap();
+    assert_eq!(shown["preferences"]["editor"], "vscode");
+    assert_eq!(shown["project_context"], "D:\\Projects\\calc");
+
+    // TaskTracker::recovery_context skips completed steps and identifies the remaining step.
+    let mut tracker = TaskTracker::default();
+    tracker.restore_checkpoint(
+        TaskPlan {
+            task_id: "t-rec".into(),
+            goal: "Edit main.py and run tests".into(),
+            steps: vec![
+                TaskStepRecord {
+                    index: 0,
+                    description: "Create hello.py".into(),
+                    dependencies: vec![],
+                    risk: "autonomous".into(),
+                    retries: 0,
+                    max_retries: 2,
+                    state: TaskStepState::Completed,
+                    last_error: None,
+                },
+                TaskStepRecord {
+                    index: 1,
+                    description: "Edit hello.py output".into(),
+                    dependencies: vec![0],
+                    risk: "autonomous".into(),
+                    retries: 1,
+                    max_retries: 2,
+                    state: TaskStepState::Recovering,
+                    last_error: Some("Stale observation".into()),
+                },
+            ],
+        },
+        1,
+    );
+    assert!(tracker.dependencies_satisfied(1));
+    let ctx = tracker.recovery_context().unwrap();
+    assert!(ctx.contains("skipping completed [Create hello.py]"));
+    assert!(ctx.contains("next: Edit hello.py output"));
+
+    // Clear history preserves learned app paths & preferences unless --all is passed.
+    dispatch_task(&store, TaskCommand::Clear { all: false }).unwrap();
+    assert_eq!(
+        store
+            .load()
+            .unwrap()
+            .preferences
+            .get("editor")
+            .map(String::as_str),
+        Some("vscode")
+    );
+    dispatch_task(&store, TaskCommand::Clear { all: true }).unwrap();
+    assert!(store.load().unwrap().preferences.is_empty());
 }

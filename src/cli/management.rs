@@ -101,6 +101,20 @@ pub async fn dispatch_management(
         Command::Memory { action } => {
             ipc_output(dispatch_memory(ipc, store, action.unwrap_or_default()).await)?
         }
+        Command::Task { action } => {
+            let root = crate::config::default_config_dir().ok_or(ManagementError {
+                code: ExitStatusCode::Unavailable,
+                json: None,
+                detail: Some("Config directory unavailable".into()),
+            })?;
+            let task_store =
+                crate::config::task_store::TaskStore::new(&root).map_err(|e| ManagementError {
+                    code: ExitStatusCode::Config,
+                    json: None,
+                    detail: Some(e.to_string()),
+                })?;
+            dispatch_task(&task_store, action.unwrap_or_default())?
+        }
         Command::Uplink { action } => {
             ipc_output(dispatch_uplink(ipc, action.unwrap_or_default()).await)?
         }
@@ -148,6 +162,46 @@ pub async fn dispatch_management(
         }
     };
     Ok(Some(output))
+}
+
+pub fn dispatch_task(
+    store: &crate::config::task_store::TaskStore,
+    action: TaskCommand,
+) -> Result<Value, ManagementError> {
+    let map_err = |err: io::Error| ManagementError {
+        code: if err.kind() == io::ErrorKind::InvalidData
+            || err.kind() == io::ErrorKind::InvalidInput
+        {
+            ExitStatusCode::Config
+        } else {
+            ExitStatusCode::Runtime
+        },
+        json: None,
+        detail: Some(err.to_string()),
+    };
+    match action {
+        TaskCommand::Show => to_value(store.load().map_err(map_err)?).map_err(Into::into),
+        TaskCommand::Clear { all } => {
+            if all {
+                store.clear_all().map_err(map_err)?;
+            } else {
+                store.clear_history().map_err(map_err)?;
+            }
+            Ok(json!({ "ok": true, "cleared_all": all }))
+        }
+        TaskCommand::Prefer { key, value } => {
+            store.set_preference(&key, &value).map_err(map_err)?;
+            Ok(json!({ "ok": true, "preference": key }))
+        }
+        TaskCommand::AppPath { app, path } => {
+            store.record_app_path(&app, &path).map_err(map_err)?;
+            Ok(json!({ "ok": true, "app": app }))
+        }
+        TaskCommand::Project { context } => {
+            store.set_project_context(&context).map_err(map_err)?;
+            Ok(json!({ "ok": true }))
+        }
+    }
 }
 
 pub fn dispatch_config(path: &Path, action: ConfigCommand) -> Result<Value, ModelError> {

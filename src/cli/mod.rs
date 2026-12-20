@@ -92,6 +92,11 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<MemoryCommand>,
     },
+    /// Inspect or manage persistent task memory, preferences, and checkpoints.
+    Task {
+        #[command(subcommand)]
+        action: Option<TaskCommand>,
+    },
     #[command(subcommand)]
     /// Inspect or control the active session.
     Session(SessionCommand),
@@ -309,6 +314,26 @@ pub enum MemoryCommand {
     },
     Reload,
 }
+#[derive(Subcommand, Default)]
+pub enum TaskCommand {
+    #[default]
+    Show,
+    Clear {
+        #[arg(long)]
+        all: bool,
+    },
+    Prefer {
+        key: String,
+        value: String,
+    },
+    AppPath {
+        app: String,
+        path: String,
+    },
+    Project {
+        context: String,
+    },
+}
 #[derive(Subcommand)]
 pub enum SessionCommand {
     Status,
@@ -525,5 +550,5 @@ pub async fn dispatch_self_check(
 mod management;
 pub use management::{
     DaemonProcess, ManagementError, dispatch_config, dispatch_credentials, dispatch_daemon,
-    dispatch_management, dispatch_provider, ipc_output,
+    dispatch_management, dispatch_provider, dispatch_task, ipc_output,
 };

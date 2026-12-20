@@ -1050,6 +1050,7 @@ impl Owner {
         let spoken = text.to_owned();
         let events = self.events.clone();
         self.tts_task = Some(tokio::spawn(async move {
+            tts.stop().await;
             if let Err(reason) = tts.speak(spoken, voice, speed).await {
                 tracing::debug!(%reason, "Local TTS playback skipped; keeping text output");
                 let _ = events;

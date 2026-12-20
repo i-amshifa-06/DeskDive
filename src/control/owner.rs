@@ -1326,8 +1326,20 @@ impl Owner {
         mut result: Result<ResultMsg, ControlError>,
     ) {
         self.finalize_active_step(&result);
-        let step_idx = self.task.snapshot().current_step;
-        let task_id = self.task.snapshot().task_id;
+        let snap_before = self.task.snapshot();
+        let step_idx = snap_before.current_step;
+        let task_id = snap_before.task_id.clone();
+        let completed_open_app = step_idx
+            .and_then(|idx| snap_before.steps.get(idx))
+            .and_then(|step| {
+                step.description
+                    .strip_prefix("launch_app ")
+                    .or_else(|| step.description.strip_prefix("open_app "))
+                    .or_else(|| step.description.strip_prefix("focus_window "))
+            })
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
         match &result {
             Ok(ResultMsg::Verified(Evidence {
                 verdict: Verdict::Confirmed { reason },
@@ -1341,6 +1353,13 @@ impl Owner {
                     None,
                     &format!("verified: {reason}"),
                 );
+                if let (Some(store), Some(target)) = (&self.task_store, &completed_open_app) {
+                    let app_name = std::path::Path::new(target)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(target);
+                    let _ = store.record_app_path(app_name, target);
+                }
                 self.task.complete_current_step();
             }
             Ok(ResultMsg::Executed { .. })
@@ -1353,6 +1372,13 @@ impl Owner {
                     None,
                     "executed",
                 );
+                if let (Some(store), Some(target)) = (&self.task_store, &completed_open_app) {
+                    let app_name = std::path::Path::new(target)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(target);
+                    let _ = store.record_app_path(app_name, target);
+                }
                 self.task.complete_current_step();
             }
             Ok(ResultMsg::Failed(reason))

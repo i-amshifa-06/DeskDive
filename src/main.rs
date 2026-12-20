@@ -898,6 +898,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         Some(
             Command::Daemon(_)
                 | Command::Memory { .. }
+                | Command::Task { .. }
                 | Command::Connect { .. }
                 | Command::Disconnect { .. }
                 | Command::Usage { .. }
