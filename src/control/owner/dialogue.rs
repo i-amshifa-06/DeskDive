@@ -546,6 +546,61 @@ impl<'a> RememberIntent<'a> {
     }
 }
 
+enum VoiceControlIntent {
+    EmergencyStop,
+    Pause,
+    Resume,
+    Cancel,
+    Status,
+    Repeat,
+}
+
+fn parse_voice_control(config: &ControlConfig, text: &str) -> Option<VoiceControlIntent> {
+    let mut normalized = addressed(config, text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(text)
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for prefix in [
+        "hey deskdive,",
+        "hey deskdive",
+        "ok deskdive,",
+        "ok deskdive",
+        "deskdive,",
+        "deskdive",
+        "please",
+    ] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            normalized = rest.trim_start_matches([',', ':', ' ']).to_owned();
+        }
+    }
+    match normalized.as_str() {
+        "stop" | "stop immediately" | "emergency stop" | "halt" | "停止" | "停" => {
+            Some(VoiceControlIntent::EmergencyStop)
+        }
+        "cancel" | "cancel task" | "cancel what you're doing" | "abort" | "取消" => {
+            Some(VoiceControlIntent::Cancel)
+        }
+        "pause" | "pause what you're doing" | "hold on" | "暂停" => {
+            Some(VoiceControlIntent::Pause)
+        }
+        "continue" | "resume" | "resume task" | "go ahead" | "继续" => {
+            Some(VoiceControlIntent::Resume)
+        }
+        "status" | "task status" | "what is the status" | "progress" | "状态" => {
+            Some(VoiceControlIntent::Status)
+        }
+        "repeat" | "say that again" | "repeat last response" | "重复" => {
+            Some(VoiceControlIntent::Repeat)
+        }
+        _ => None,
+    }
+}
+
 fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
     if !config.wake_enabled {
         return Some(text);
@@ -911,7 +966,41 @@ impl Owner {
         }
     }
 
+    pub(super) fn cancel_tts(&mut self) {
+        if let Some(handle) = self.tts_task.take() {
+            handle.abort();
+        }
+        if let Some(tts) = self.tts.clone() {
+            tokio::spawn(async move {
+                tts.stop().await;
+            });
+        }
+    }
+
+    pub(super) fn speak_local(&mut self, text: &str) {
+        let Some(tts) = self.tts.clone() else {
+            return;
+        };
+        if !self.config.tts.enabled || self.muted || text.trim().is_empty() {
+            return;
+        }
+        if let Some(handle) = self.tts_task.take() {
+            handle.abort();
+        }
+        let voice = self.config.tts.voice.clone();
+        let speed = self.config.tts.speed;
+        let spoken = text.to_owned();
+        let events = self.events.clone();
+        self.tts_task = Some(tokio::spawn(async move {
+            if let Err(reason) = tts.speak(spoken, voice, speed).await {
+                tracing::debug!(%reason, "Local TTS playback skipped; keeping text output");
+                let _ = events;
+            }
+        }));
+    }
+
     async fn stop_playback(&mut self) {
+        self.cancel_tts();
         self.audio_queue.clear();
         self.clear_playback();
         if let Some(audio) = &self.audio
@@ -1242,6 +1331,9 @@ impl Owner {
                 } else {
                     brain.finishing += 1;
                 }
+                if let Some(response) = self.task.last_response().map(str::to_owned) {
+                    self.speak_local(&response);
+                }
             }
             BrainEvent::Interrupted => {
                 let brain = self.dialogue.as_mut().unwrap();
@@ -1570,21 +1662,37 @@ impl Owner {
         if matches!(self.status.state, Running | Reviewing)
             && let Some(Ok(speech)) = &event
         {
-            if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech {
-                match addressed(&self.config, text)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(text)
-                    .trim()
-                    .trim_end_matches(['.', '!', '。', '！'])
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "stop" | "emergency stop" | "停止" | "停" => {
+            if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech
+                && let Some(intent) = parse_voice_control(&self.config, text)
+            {
+                match intent {
+                    VoiceControlIntent::EmergencyStop => {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
-                    "cancel" | "取消" => {
+                    VoiceControlIntent::Cancel => {
+                        self.task.cancel();
                         let _ = self.interrupt(Paused).await;
+                        return;
+                    }
+                    VoiceControlIntent::Pause => {
+                        let _ = self.interrupt(Paused).await;
+                        return;
+                    }
+                    VoiceControlIntent::Status if matches!(speech, SpeechEvent::Final(_)) => {
+                        let summary = self.task.status_summary();
+                        let _ = self.events.send(SessionEvent::Text(summary.clone()));
+                        self.speak_local(&summary);
+                        return;
+                    }
+                    VoiceControlIntent::Repeat if matches!(speech, SpeechEvent::Final(_)) => {
+                        let reply = self
+                            .task
+                            .last_response()
+                            .unwrap_or("No response to repeat yet.")
+                            .to_owned();
+                        let _ = self.events.send(SessionEvent::Text(reply.clone()));
+                        self.speak_local(&reply);
                         return;
                     }
                     _ => {}
@@ -1595,8 +1703,63 @@ impl Owner {
                 return;
             }
         }
+        if let Some(Ok(SpeechEvent::Final(text))) = &event
+            && let Some(intent) = parse_voice_control(&self.config, text)
+        {
+            match intent {
+                VoiceControlIntent::EmergencyStop => {
+                    let _ = self.interrupt(Terminated).await;
+                    return;
+                }
+                VoiceControlIntent::Cancel => {
+                    self.task.cancel();
+                    if self.status.state != Terminated {
+                        let _ = self.interrupt(Paused).await;
+                    }
+                    return;
+                }
+                VoiceControlIntent::Pause => {
+                    if self.status.state != Terminated {
+                        let _ = self.interrupt(Paused).await;
+                    }
+                    return;
+                }
+                VoiceControlIntent::Resume => {
+                    if self.status.state == Reviewing {
+                        let msg = "Confirmation required on desktop before resuming.".to_owned();
+                        let _ = self.events.send(SessionEvent::Text(msg.clone()));
+                        self.speak_local(&msg);
+                    } else if self.status.state == Paused {
+                        let _ = self.resume().await;
+                        let msg = "Resumed.".to_owned();
+                        let _ = self.events.send(SessionEvent::Text(msg.clone()));
+                        self.speak_local(&msg);
+                    }
+                    return;
+                }
+                VoiceControlIntent::Status => {
+                    let summary = self.task.status_summary();
+                    let _ = self.events.send(SessionEvent::Text(summary.clone()));
+                    self.speak_local(&summary);
+                    return;
+                }
+                VoiceControlIntent::Repeat => {
+                    let reply = self
+                        .task
+                        .last_response()
+                        .unwrap_or("No response to repeat yet.")
+                        .to_owned();
+                    let _ = self.events.send(SessionEvent::Text(reply.clone()));
+                    self.speak_local(&reply);
+                    return;
+                }
+            }
+        }
         let prompt = match event {
             Some(Ok(SpeechEvent::Partial(text))) => {
+                if self.status.state == Paused {
+                    return;
+                }
                 let generation = self.status.generation_id;
                 let mic = self.speech.as_mut().unwrap();
                 if *mic.started_in.get_or_insert(generation) != generation {
@@ -1611,6 +1774,9 @@ impl Owner {
             }
             Some(Ok(SpeechEvent::Final(text))) => {
                 self.partial(String::new());
+                if self.status.state == Paused {
+                    return;
+                }
                 let mic = self.speech.as_mut().unwrap();
                 if mic
                     .started_in
@@ -1698,6 +1864,7 @@ impl Owner {
                 BrainInput::Audio(onset)
             }
             Some(Ok(SpeechEvent::SpeechStarted)) => {
+                self.cancel_tts();
                 self.partial(String::new());
                 self.speech.as_mut().unwrap().check = None;
                 if self.status.state == Running && !self.config.wake_enabled {

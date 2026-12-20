@@ -18,6 +18,7 @@ mod rate;
 
 mod mock;
 pub use mock::MockAudio;
+pub mod tts;
 
 const QUEUE_DEPTH: usize = 8;
 const CAPTURE_SAMPLES: usize = 320;

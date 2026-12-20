@@ -90,7 +90,27 @@ pub struct AppConfig {
     #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
+    pub tts: TtsSettings,
+    #[serde(default)]
     pub uplinks: BTreeMap<String, UplinkConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtsSettings {
+    pub enabled: bool,
+    pub voice: Option<String>,
+    pub speed: f32,
+}
+
+impl Default for TtsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            voice: None,
+            speed: 1.0,
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -102,6 +122,7 @@ impl Default for AppConfig {
             control: ControlSettings::default(),
             ui: UiSettings::default(),
             memory: MemoryConfig::default(),
+            tts: TtsSettings::default(),
             uplinks: BTreeMap::new(),
         }
     }
@@ -627,9 +648,17 @@ pub struct ResolvedRole {
 pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
     !doc.contains_key("profiles")
         && !doc.contains_key("verify_roi")
-        && (["version", "providers", "control", "ui", "memory", "uplinks"]
-            .iter()
-            .any(|key| doc.contains_key(key))
+        && ([
+            "version",
+            "providers",
+            "control",
+            "ui",
+            "memory",
+            "tts",
+            "uplinks",
+        ]
+        .iter()
+        .any(|key| doc.contains_key(key))
             || doc
                 .get("routing")
                 .and_then(toml_edit::Item::as_table_like)
@@ -672,6 +701,12 @@ impl AppConfig {
             return Err(invalid(
                 "Verification dimensions and HUD scale must be positive",
             ));
+        }
+        if !self.tts.speed.is_finite()
+            || !(0.5..=2.0).contains(&self.tts.speed)
+            || self.tts.voice.as_deref().is_some_and(looks_secret)
+        {
+            return Err(invalid("Invalid TTS settings"));
         }
         if self.control.monitor_id.as_deref().is_some_and(looks_secret)
             || self.ui.locale.as_deref().is_some_and(looks_secret)

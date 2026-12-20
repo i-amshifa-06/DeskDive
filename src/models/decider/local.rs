@@ -61,7 +61,16 @@ impl LocalDecider {
             };
             phrase = rest;
         }
-        for prefix in ["could you ", "can you ", "please ", "请", "帮我"] {
+        for prefix in [
+            "hey deskdive ",
+            "ok deskdive ",
+            "deskdive ",
+            "could you ",
+            "can you ",
+            "please ",
+            "请",
+            "帮我",
+        ] {
             phrase = phrase.strip_prefix(prefix).unwrap_or(phrase).trim_start();
         }
         if chatter(phrase) {
@@ -117,9 +126,48 @@ fn chatter(phrase: &str) -> bool {
 
 fn instruction(phrase: &str) -> bool {
     let verbs = [
-        "click", "open", "close", "launch", "scroll", "type", "press", "paste", "copy", "select",
-        "switch", "drag", "move", "save", "delete", "stop", "cancel", "minimize", "maximize",
+        "click",
+        "open",
+        "close",
+        "launch",
+        "scroll",
+        "type",
+        "press",
+        "paste",
+        "copy",
+        "select",
+        "switch",
+        "drag",
+        "move",
+        "save",
+        "delete",
+        "stop",
+        "cancel",
+        "minimize",
+        "maximize",
         "focus",
+        "search",
+        "create",
+        "organize",
+        "research",
+        "explain",
+        "analyze",
+        "find",
+        "fix",
+        "take",
+        "write",
+        "build",
+        "make",
+        "run",
+        "show",
+        "describe",
+        "check",
+        "summarize",
+        "pause",
+        "resume",
+        "continue",
+        "status",
+        "repeat",
     ];
     phrase
         .split_whitespace()

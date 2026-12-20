@@ -138,7 +138,11 @@ impl Owner {
             self.progress = gate::ProgressGuard::default();
             self.status.state = Ready;
             self.task.resume();
-            self.listen();
+            if self.speech.is_some() {
+                self.status.state = Listening;
+            } else {
+                self.listen();
+            }
             self.present().await?;
         }
         Ok(())
@@ -163,6 +167,7 @@ impl Owner {
     pub(super) async fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         if muted {
+            self.cancel_tts();
             self.partial(String::new());
             self.speech = None;
             if self.status.state == Listening {
@@ -253,6 +258,7 @@ impl Owner {
                 self.task.pause();
             }
         }
+        self.cancel_tts();
         let leaving_running = self.status.state == Running && state == Listening;
         self.overlay.invalidate_feedback(self.status.generation_id);
         self.retire_generation();
@@ -293,6 +299,14 @@ impl Owner {
         }
         if leaving_running {
             self.takeover_until = Some(Instant::now());
+        }
+        if state == Paused
+            && self.config.autonomy_tier == AutonomyTier::PersonalAutonomous
+            && self.monitor == MonitorState::Healthy
+            && !self.muted
+            && !self.models.capabilities.brain_audio_input
+        {
+            self.listen();
         }
         drained
     }
