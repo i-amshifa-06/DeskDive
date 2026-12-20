@@ -1,0 +1,61 @@
+name: Windows x64 Personal Build (d613575)
+
+on:
+  push:
+    branches:
+      - ci/windows-x64-d613575
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    name: Windows x64 (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc-d613575
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Check Clippy
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+      - name: Run full Windows x64 test suite
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+      - name: Build Windows x64 release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package archive and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/deskdive.exe" "dist/deskdive.exe"
+          Compress-Archive -Path "dist/deskdive.exe", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD_PARTY_LICENSES" -DestinationPath "deskdive-d613575-x86_64-pc-windows-msvc.zip" -Force
+          $zipHash = (Get-FileHash -Algorithm SHA256 "deskdive-d613575-x86_64-pc-windows-msvc.zip").Hash.ToLower()
+          $exeHash = (Get-FileHash -Algorithm SHA256 "dist/deskdive.exe").Hash.ToLower()
+          @(
+            "$zipHash  deskdive-d613575-x86_64-pc-windows-msvc.zip"
+            "$exeHash  deskdive.exe"
+          ) | Set-Content -Path "SHA256SUMS" -Encoding Ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskdive-d613575-x86_64-pc-windows-msvc-unsigned
+          path: |
+            deskdive-d613575-x86_64-pc-windows-msvc.zip
+            SHA256SUMS
