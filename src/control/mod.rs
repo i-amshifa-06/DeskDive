@@ -15,8 +15,9 @@ pub mod claim;
 pub(crate) mod gate;
 mod instant;
 mod motion;
-mod native;
+pub mod native;
 mod owner;
+pub mod task;
 pub mod validation;
 mod work;
 
@@ -27,6 +28,9 @@ pub use owner::{
     admission::AdmissionDecision,
     authority::{Authority, ExecutionEpoch, GrantId, GrantLease, GrantOwner, ProposalOrigin},
     review::{ReviewApproval, ReviewOrigin},
+};
+pub use task::{
+    RetryDisposition, TaskPhase, TaskPlan, TaskSnapshot, TaskStepRecord, TaskStepState, TaskTracker,
 };
 pub use validation::ControlValidation;
 
@@ -418,6 +422,7 @@ pub struct ControlConfig {
     /// Retained for source compatibility. Physical stop always uses 350 ms.
     pub double_escape_window: Duration,
     pub review_timeout: Duration,
+    pub post_confirm_grace: Duration,
     pub model_timeout: Duration,
     pub capture: CaptureRequest,
 }
@@ -458,6 +463,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             deadband_px: 6.,
             double_escape_window: DOUBLE_ESCAPE_WINDOW,
             review_timeout: Duration::from_secs(settings.review_timeout_secs.unwrap_or(10)),
+            post_confirm_grace: Duration::from_millis(350),
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
             capture: CaptureRequest {
                 monitor_id: settings.monitor_id.clone(),
@@ -525,6 +531,7 @@ impl CommandReply {
 // Session controls stay available while a serialized desktop operation is pending.
 enum Control {
     Status(Reply<ControlStatus>),
+    TaskStatus(Reply<TaskSnapshot>),
     ClientStatus(Reply<ControlStatus>),
     Subscribe(Reply<broadcast::Receiver<SessionEvent>>),
     Command(CommandOrigin, String, CommandReply),
@@ -653,6 +660,10 @@ impl ControlHandle {
 
     pub async fn status(&self) -> Result<ControlStatus, ControlError> {
         ask(&self.controls, Control::Status).await
+    }
+
+    pub async fn task_status(&self) -> Result<TaskSnapshot, ControlError> {
+        ask(&self.controls, Control::TaskStatus).await
     }
 
     /// The implicit MCP envelope must name the client's view during dialogue.

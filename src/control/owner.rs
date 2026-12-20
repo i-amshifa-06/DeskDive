@@ -111,6 +111,7 @@ pub(super) struct Owner {
     shapes: Vec<OverlayShape>,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
+    confirm_grace_until: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -148,6 +149,7 @@ pub(super) struct Owner {
     dry_run_steps: Vec<Step>,
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
+    task: TaskTracker,
 }
 
 impl Owner {
@@ -220,6 +222,7 @@ impl Owner {
             shapes: Vec::new(),
             last_escape: None,
             takeover_until: None,
+            confirm_grace_until: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -257,6 +260,7 @@ impl Owner {
             dry_run_steps: Vec::new(),
             last_usage: crate::models::brain::Usage::default(),
             active_step: None,
+            task: TaskTracker::default(),
         }
     }
 
@@ -508,6 +512,9 @@ impl Owner {
                 let status = self.status_snapshot();
                 let _ = reply.send(Ok(status));
             }
+            Control::TaskStatus(reply) => {
+                let _ = reply.send(Ok(self.task.snapshot()));
+            }
             Control::ClientStatus(reply) => {
                 let mut status = self.status_snapshot();
                 if self.dialogue.is_some() || self.client_observation.is_some() {
@@ -725,10 +732,18 @@ impl Owner {
             }
             InputKind::Key { pressed, .. } => pressed,
             // The user must be able to move the pointer to a trusted decision.
+            // Immediately after clicking Confirm, ignore small mouse settle within
+            // `post_confirm_grace`, while still honoring large deliberate swipes.
             InputKind::Motion { dx, dy } => {
-                running
-                    && dx.hypot(dy) > self.config.deadband_px
-                    && self.overlay.active_trusted().is_none()
+                let in_confirm_grace = self
+                    .confirm_grace_until
+                    .is_some_and(|until| event.at <= until);
+                let threshold = if in_confirm_grace {
+                    self.config.deadband_px.max(48.0)
+                } else {
+                    self.config.deadband_px
+                };
+                running && dx.hypot(dy) > threshold && self.overlay.active_trusted().is_none()
             }
             InputKind::Button {
                 pressed,
@@ -1261,6 +1276,28 @@ impl Owner {
         mut result: Result<ResultMsg, ControlError>,
     ) {
         self.finalize_active_step(&result);
+        match &result {
+            Ok(ResultMsg::Verified(Evidence {
+                verdict: Verdict::Confirmed { .. },
+                ..
+            }))
+            | Ok(ResultMsg::Executed { .. })
+            | Ok(ResultMsg::Block(BlockOutcome::Completed { .. })) => {
+                self.task.complete_current_step();
+            }
+            Ok(ResultMsg::Failed(reason))
+            | Ok(ResultMsg::AppliedUnverified { reason, .. })
+            | Ok(ResultMsg::Block(BlockOutcome::Aborted { reason, .. })) => {
+                let recoverable = task::is_recoverable_reason(reason);
+                let _ = self.task.record_failure(reason, recoverable);
+            }
+            Err(error) => {
+                let msg = error.to_string();
+                let recoverable = task::is_recoverable_reason(&msg);
+                let _ = self.task.record_failure(&msg, recoverable);
+            }
+            _ => {}
+        }
         if self.block.is_none() {
             self.flush_dry_run_steps(&result);
         }
@@ -1300,6 +1337,15 @@ impl Owner {
             return;
         }
         ControlValidation::normalize(&mut update);
+        let risk_label = match gate::classify_action(&update, self.config.autonomy_tier, true) {
+            ActionRisk::Autonomous => "autonomous",
+            ActionRisk::ConfirmationRequired(_) => "confirmation_required",
+            ActionRisk::AlwaysProtected(_) => "always_protected",
+        };
+        let step_desc = gate::summary(&update);
+        if reply.tool.is_some() || self.instant_turn {
+            self.task.push_step(&step_desc, risk_label);
+        }
         self.active_command = reply.active_tool();
         let admission = admission::SafetyAdmission {
             review_id: self.status.next_seq - 1,
@@ -1340,6 +1386,7 @@ impl Owner {
         }
         let entering = self.status.state != Running;
         self.status.state = Running;
+        self.task.mark_running();
         if let Some(changes) = canvas::changes(&update) {
             self.annotate(reply, changes, None);
             return;

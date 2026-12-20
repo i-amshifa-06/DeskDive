@@ -893,7 +893,6 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
 // a strictly isolated vertical blinking text caret.
 // The human pointer can move independently of the target during confirmation.
 pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
-    const MAX_CHANNEL_DRIFT: u8 = 8;
     if before.bounds != after.bounds
         || before.monitors != after.monitors
         || before.active_window != after.active_window
@@ -905,10 +904,22 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
         return Gate::Allow;
     }
     let (w, h) = before.frame.dimensions();
-    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    recheck_region(before, after, 0, 0, w, h)
+}
+
+fn recheck_region(
+    before: &Observation,
+    after: &Observation,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> Gate {
+    const MAX_CHANNEL_DRIFT: u8 = 8;
+    let (mut left, mut top, mut right, mut bottom) = (x1, y1, 0, 0);
     let mut changed = 0u32;
-    for row in 0..h {
-        for col in 0..w {
+    for row in y0..y1 {
+        for col in x0..x1 {
             let a = before.frame.get_pixel(col, row).0;
             let b = after.frame.get_pixel(col, row).0;
             if (0..4).all(|i| a[i].abs_diff(b[i]) <= MAX_CHANNEL_DRIFT) {
@@ -929,6 +940,67 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
     } else {
         Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
     }
+}
+
+fn spatial_roi(pin: &ResolvedAction) -> Option<Rect> {
+    const TARGET_HALF_EXTENT: i32 = 48;
+    let frame_point = |x: i32, y: i32| Rect {
+        x: (x - pin.bounds.x - TARGET_HALF_EXTENT).max(0),
+        y: (y - pin.bounds.y - TARGET_HALF_EXTENT).max(0),
+        width: (TARGET_HALF_EXTENT * 2) as u32,
+        height: (TARGET_HALF_EXTENT * 2) as u32,
+    };
+    match pin.step {
+        ResolvedStep::Click { target, .. }
+        | ResolvedStep::Scroll { target, .. }
+        | ResolvedStep::Move(target) => Some(frame_point(target.point.0, target.point.1)),
+        ResolvedStep::Drag { from, to } => {
+            let min_x = from.point.0.min(to.point.0) - pin.bounds.x - TARGET_HALF_EXTENT;
+            let min_y = from.point.1.min(to.point.1) - pin.bounds.y - TARGET_HALF_EXTENT;
+            let max_x = from.point.0.max(to.point.0) - pin.bounds.x + TARGET_HALF_EXTENT;
+            let max_y = from.point.1.max(to.point.1) - pin.bounds.y + TARGET_HALF_EXTENT;
+            Some(Rect {
+                x: min_x.max(0),
+                y: min_y.max(0),
+                width: (max_x - min_x.max(0)).max(1) as u32,
+                height: (max_y - min_y.max(0)).max(1) as u32,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Under `PersonalAutonomous`, recheck keeps strict display/window invariants
+/// while scoping pixel-drift checks to the spatial target ROI so ambient
+/// background updates (clock ticks, animations) do not abort confirmed actions.
+pub(super) fn recheck_for_action(
+    before: &Observation,
+    after: &Observation,
+    pin: Option<&ResolvedAction>,
+    tier: AutonomyTier,
+) -> Gate {
+    if tier == AutonomyTier::Standard {
+        return recheck(before, after);
+    }
+    if before.bounds != after.bounds
+        || before.monitors != after.monitors
+        || before.active_window != after.active_window
+        || before.frame.dimensions() != after.frame.dimensions()
+    {
+        return Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into());
+    }
+    let Some(roi) = pin.and_then(spatial_roi) else {
+        return Gate::Allow;
+    };
+    if before.frame == after.frame {
+        return Gate::Allow;
+    }
+    let (w, h) = before.frame.dimensions();
+    let x0 = (roi.x.max(0) as u32).min(w);
+    let y0 = (roi.y.max(0) as u32).min(h);
+    let x1 = x0.saturating_add(roi.width).min(w);
+    let y1 = y0.saturating_add(roi.height).min(h);
+    recheck_region(before, after, x0, y0, x1, y1)
 }
 
 #[cfg(test)]
@@ -978,6 +1050,62 @@ mod tests {
         }
         assert!(matches!(
             recheck(&before, &obs_with(wide)),
+            Gate::Block(reason) if reason == crate::ui_copy::ERR_DRIFT_CANCELLED
+        ));
+    }
+
+    #[test]
+    fn personal_autonomous_recheck_ignores_off_target_ambient_drift_but_blocks_target_drift() {
+        let base = image::RgbaImage::from_pixel(200, 200, image::Rgba([10, 10, 10, 255]));
+        let before = obs_with(base.clone());
+        let pin = ResolvedAction {
+            observation_id: 1,
+            bounds: before.bounds,
+            step: ResolvedStep::Click {
+                target: ResolvedTarget {
+                    point: (30, 30),
+                    bounds: None,
+                },
+                button: MouseButton::Left,
+                count: 1,
+            },
+        };
+
+        // Corner taskbar clock change outside target ROI does not abort under PersonalAutonomous.
+        let mut corner = base.clone();
+        for y in 180..195 {
+            for x in 175..195 {
+                corner.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+            }
+        }
+        assert!(matches!(
+            recheck(&before, &obs_with(corner.clone())),
+            Gate::Block(_)
+        ));
+        assert_eq!(
+            recheck_for_action(
+                &before,
+                &obs_with(corner),
+                Some(&pin),
+                AutonomyTier::PersonalAutonomous
+            ),
+            Gate::Allow
+        );
+
+        // Drift inside target ROI still blocks.
+        let mut on_target = base;
+        for y in 25..35 {
+            for x in 25..35 {
+                on_target.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+            }
+        }
+        assert!(matches!(
+            recheck_for_action(
+                &before,
+                &obs_with(on_target),
+                Some(&pin),
+                AutonomyTier::PersonalAutonomous
+            ),
             Gate::Block(reason) if reason == crate::ui_copy::ERR_DRIFT_CANCELLED
         ));
     }

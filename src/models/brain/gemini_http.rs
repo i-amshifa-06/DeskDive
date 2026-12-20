@@ -17,6 +17,8 @@ pub(crate) const OPERATIONAL: bool = true;
 
 const COORDINATE_SYSTEM_INSTRUCTION: &str = "When calling desktop pointer tools (click, move, drag, scroll, circle, arrow, label), express every x and y coordinate as a normalized floating-point fraction in [0.0, 1.0] of the full screenshot width and height: (0.0, 0.0) is top-left, (0.5, 0.5) is center, (0.25, 0.25) is upper-left quarter, and (1.0, 1.0) is bottom-right. Never output pixel coordinates (such as 960 or 540) or [0, 1000] grid coordinates (such as 972).";
 
+const AUTONOMOUS_TASK_INSTRUCTION: &str = "For multi-step desktop tasks, decompose the request into sequential steps, execute routine actions directly (preferring semantic_action for launch_app/open_url/focus_window and action_block for short low-risk step sequences when enabled), inspect the updated screenshot to verify progress, recover cleanly from transient target misses using updated coordinates, and report concise completion results rather than giving manual instructions.";
+
 pub(in crate::models) type GeminiHttp = Client<Gemini>;
 #[derive(Clone)]
 pub(in crate::models) struct Gemini;
@@ -109,7 +111,10 @@ impl Codec for Gemini {
             "contents":history.iter().chain(turn).collect::<Vec<_>>(),
             "tools":[{"functionDeclarations":tools}]
         });
-        let mut parts = vec![json!({"text": COORDINATE_SYSTEM_INSTRUCTION})];
+        let mut parts = vec![
+            json!({"text": COORDINATE_SYSTEM_INSTRUCTION}),
+            json!({"text": AUTONOMOUS_TASK_INSTRUCTION}),
+        ];
         if !epoch.prefix.is_empty() {
             parts.push(json!({"text": epoch.prefix}));
         }

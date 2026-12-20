@@ -809,7 +809,10 @@ impl Owner {
 
     pub(super) fn prepare_brain(&mut self, input: BrainInput, reply: Option<Reply<()>>) {
         self.hud_command = match &input {
-            BrainInput::Text(text) => Some(Arc::from(text.as_str())),
+            BrainInput::Text(text) => {
+                self.task.begin_task(text);
+                Some(Arc::from(text.as_str()))
+            }
             _ => None,
         };
         let mut work = self.work();
@@ -1313,6 +1316,7 @@ impl Owner {
                 }
             }
             BrainEvent::TextDelta(text) => {
+                self.task.record_response_text(&text);
                 let _ = self.events.send(SessionEvent::Text(text));
             }
         }
@@ -1462,6 +1466,7 @@ impl Owner {
         });
         if self.status.state == Ready {
             self.status.state = Listening;
+            self.task.set_listening();
         }
     }
 

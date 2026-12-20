@@ -96,6 +96,7 @@ impl Owner {
         self.review_ctrl = false;
         self.status.state = Reviewing;
         self.status.review_id = Some(review_id);
+        self.task.mark_waiting_for_approval();
         let original_bounds = if reply.caller.is_some() {
             self.client_observation.as_ref().or(self.last.as_ref())
         } else {
@@ -239,6 +240,8 @@ impl Owner {
             return;
         };
         let baseline = (pin.observation_id, pin.bounds);
+        let tier = self.config.autonomy_tier;
+        let pin_for_check = pin.clone();
         let mut work = self.work();
         let mut scene = self.scene();
         scene.pill = PillState::Running;
@@ -256,7 +259,7 @@ impl Owner {
                 if !on_display(&pin, &after.monitors) {
                     return Ok(Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into()));
                 }
-                let gate = gate::recheck(&before, &after);
+                let gate = gate::recheck_for_action(&before, &after, Some(&pin_for_check), tier);
                 if gate == Gate::Allow {
                     work.wait(work.overlay.present_hud(scene, context)).await?;
                 }
@@ -299,6 +302,7 @@ impl Owner {
                     && Instant::now() < pending.prompt.deadline =>
             {
                 self.status.state = Running;
+                self.confirm_grace_until = Some(Instant::now() + self.config.post_confirm_grace);
                 self.execute(pending.update, reply, Some((approval, pin)));
                 return;
             }
@@ -306,6 +310,16 @@ impl Owner {
             Ok(_) => Ok(ResultMsg::Failed("Review expired".into())),
             Err(err) => Err(err),
         };
+        let recoverable_dialogue_drift = self.config.autonomy_tier
+            == AutonomyTier::PersonalAutonomous
+            && reply.caller.is_none()
+            && self.dialogue.is_some()
+            && matches!(&result, Ok(ResultMsg::Failed(reason)) if task::is_recoverable_reason(reason));
+        if recoverable_dialogue_drift {
+            self.status.state = Running;
+            self.finish_review(approval, Some(reply), result);
+            return;
+        }
         let _ = self.interrupt(Paused).await;
         self.finish_review(approval, Some(reply), result);
     }
